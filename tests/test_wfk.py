@@ -438,5 +438,23 @@ class Base(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("always-fail", out)
 
+    def test_evidence_from_other_wfk_version_is_rejected(self):
+        """换了尺子版本，旧证据必须失效（否则工具改了、结论还算数）。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(self.wfk("gate", iid, "status", cwd=wt)[0], 0)
+        # 篡改：把证据里的版本号改成别的版本
+        ledger = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        text = ledger.read_text(encoding="utf-8")
+        new = re.sub(r"wfk=[0-9.]+", "wfk=0.0.1", text)
+        self.assertNotEqual(new, text, "证据里没有 wfk= 版本号")
+        ledger.write_text(new, encoding="utf-8")
+        self.commit_all("伪造成别的版本的证据")
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("wfk", out.lower())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.4.0"   # 0.4 = 2026-11-18 可信度加固（证据四件套 / 完成矩阵 / 改动面审计 / 尺子体检 G3）
+__version__ = "0.5.0"   # 0.5 = 证据五件套：证据必须记录"哪一版 wfk 产出的"
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -1009,7 +1009,8 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     ev = iss.meta.setdefault("evidence", [])
     # 证据格式（2026-11-18）：commit + tree + clean + cfg 四件套，合并闸按它复核。
     # 老格式（只有 @sha）不再被认作有效证据——补提交/脏树都会被它掩盖。
-    common = f"@{sha} tree={tree} cfg={cfgid} log={log.relative_to(root).as_posix()}"
+    common = (f"@{sha} tree={tree} cfg={cfgid} wfk={__version__} "
+              f"log={log.relative_to(root).as_posix()}")
     if ok:
         line = f"G:{tier or 'gate'}:{step['name']} PASS {dur}s clean=yes {common}"
     else:
@@ -1021,9 +1022,14 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
 
 
 def evidence_valid(line: str, head: str, tree: str) -> bool:
-    """一条证据是否对「这个提交的这棵树」有效。"""
+    """一条证据是否对「这个提交的这棵树 + 这一版尺子」有效。
+
+    `wfk=` 是 0.5.0 加的：工具改过之后，旧证据必须失效——否则"尺子变了、
+    结论还算数"，这正是我们在 0037 事故里踩过的坑。
+    """
     return (f"@{head}" in line and " PASS " in line
-            and "clean=yes" in line and f"tree={tree}" in line)
+            and "clean=yes" in line and f"tree={tree}" in line
+            and f"wfk={__version__}" in line)
 
 
 EVIDENCE_RE = re.compile(r"^G:([^:]+):(.+?) (PASS|FAIL|SKIP)\b")
@@ -1040,13 +1046,16 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
     if not steps:
         return "incomplete", [f"{tier}：配置里没有步骤（空层不能当绿灯）"]
     recs: dict[str, list[tuple[str, str]]] = {}
+    raw: dict[str, list[str]] = {}
     for line in gate_evidence(iss, tier=tier, sha=head):
         m = EVIDENCE_RE.match(line)
         if not m:
             continue
         name, kind = m.group(2), m.group(3)
-        if kind != "SKIP" and not (f"tree={tree}" in line and "clean=yes" in line):
-            continue          # 旧格式 / 别的树的证据不算
+        raw.setdefault(name, []).append(line)
+        if kind != "SKIP" and not (f"tree={tree}" in line and "clean=yes" in line
+                                   and f"wfk={__version__}" in line):
+            continue          # 旧格式 / 别的树 / 别的尺子版本的证据都不算
         recs.setdefault(name, []).append((kind, line))
     problems: list[str] = []
     for s in steps:
@@ -1061,7 +1070,13 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
         elif any(k == "SKIP" for k, _ in got):
             problems.append(f"{tier}/{name}：被跳过（缺 --doc/--template），不计入完成")
         else:
-            problems.append(f"{tier}/{name}：缺 @{head} 的有效证据（未跑 / 已过期 / 来自脏树）")
+            vers = sorted({m.group(1) for line in (raw.get(name) or [])
+                           for m in [re.search(r"wfk=([\w.]+)", line)] if m})
+            if vers and any(v != __version__ for v in vers):
+                problems.append(f"{tier}/{name}：证据来自 wfk {'/'.join(vers)}"
+                                f"（当前 {__version__}），尺子变了必须重跑该层")
+            else:
+                problems.append(f"{tier}/{name}：缺 @{head} 的有效证据（未跑 / 已过期 / 来自脏树）")
     return ("ok" if not problems else "incomplete"), problems
 
 

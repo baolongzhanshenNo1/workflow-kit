@@ -1,7 +1,8 @@
 # workflow-kit — issue 驱动工作流的机械层
 
 > **wfk 0.4.0** — 本仓就是工作流工具本体（`git log` 即工具演进史）。
-> 版本语义：`0.x` 阶段，`0.4` = 2026-11-18 可信度加固（证据四件套 / 完成矩阵逐步骤 / 改动面审计 / 尺子体检 G3）。
+> 版本语义：`0.x` 阶段。`0.4` = 可信度加固（证据 / 完成矩阵逐步骤 / 改动面审计 / 尺子体检 G3）；
+> `0.5` = 证据绑工具版本（`wfk=<ver>`，工具改过 → 旧证据自动失效）。
 > 看板与情景室（`board/`、`situation-room/`）是独立项目，已被 `.gitignore` 排除。
 
 
@@ -18,10 +19,20 @@
 | 合并闸（按分支 HEAD 重算 + 配置变更签字 + 关闭检查前移） | **enforced** | 见 `wfk merge` |
 | `write_scope` / `[forbidden]` / `tests/**` 审计 | **enforced** | segment 级路径匹配 |
 | `blocked_by` 依赖 | **enforced** | `start` 会拦；`unblock` 校验阻塞项状态 |
-| 证据四件套（commit/tree/clean/cfg） | **enforced** | 老格式证据不再被认 |
+| 证据五件套（commit/tree/clean/cfg/**wfk 版本**） | **enforced** | 老格式、旧尺子版本的证据都不再被认 |
 | 账本原子写入（tmp + fsync + replace + 重解析） | **enforced** | 写一半不会留下截断账本 |
 | 锁 | **approximate** | 检查-写入非原子（TOCTOU），单机单人够用，多进程高并发不保证 |
 | 端口 / 跨仓 / POSIX / 日志 run id | **未实现** | 只打印提示；不建议依赖 |
+
+## 版本管理
+
+本目录就是工具的 git 仓（`main` 分支，tag 形如 `v0.5.0`）。
+
+- **改行为就要升版本**：`wfk.py` 顶部 `__version__` 一改，历史证据立刻失效，所有在跑 issue 必须重跑对应层。
+  这不是麻烦，是要的：尺子变了、结论不能还算数。
+- **发布 = 打 tag**：`git tag -a vX.Y.Z -m "..."`；`wfk --version` 可自证。
+- **不纳入仓**：`board/`、`situation-room/`（各 67M/119M，独立项目）、`__pycache__`、`*.bak-*`、`.wf/`。
+- 装在 `E:\Tools\workflow-kit`，PATH 上的 `wfk` 调用；改完跑 `python wfk.py selftest`（21 条）。
 
 ## 安装（一次性）
 
@@ -74,7 +85,7 @@ $p=[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvir
 ### 证据与完成判定（2026-11-18 加固）
 
 ```
-G:<tier>:<step> PASS <dur>s clean=yes @<短 sha> tree=<树 sha> cfg=<配置 blob> log=<相对路径>
+G:<tier>:<step> PASS <dur>s clean=yes @<短 sha> tree=<树 sha> cfg=<配置 blob> wfk=<版本> log=<相对路径>
 ```
 
 | 字段 | 证明什么 |
@@ -83,6 +94,7 @@ G:<tier>:<step> PASS <dur>s clean=yes @<短 sha> tree=<树 sha> cfg=<配置 blob
 | `tree=` | 实际被测试的树（脏工作区在 preflight 就被拒跑，E-01） |
 | `clean=yes` | 跑的时候工作区干净 |
 | `cfg=` | 用的是哪一份 `workflow.toml`（尺子身份，E-02） |
+| `wfk=` | 哪一版工具产出的（0.5 起强制；改了工具没重跑 = 证据失效） |
 
 **门禁前置**（任一不过 → exit 2，不写 PASS）：状态必须是 `in_progress`；工作区必须干净（放行 `docs/issues/` 与 `.wf/`）；
 `workflow.toml` 相对基线有改动时必须声明 `gate_config_change`；改动面必须落在 `write_scope`、
