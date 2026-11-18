@@ -132,6 +132,15 @@ class Base(unittest.TestCase):
             return meta
         raise AssertionError(f"找不到账本 {iid}")
 
+    def new_issue(self, title: str, kind: str = "hygiene", scope: str = "src/**") -> str:
+        """新建一条 issue（不 start），返回 id——id 从账本文件名取，别解析 stdout。"""
+        code, out = self.wfk("new", title, "--scope", scope, "--kind", kind,
+                             "--verify", "A1: {py} check.py")
+        self.assertEqual(code, 0, out)
+        ids = [p.name.split("-", 2)[0] + "-" + p.name.split("-", 2)[1]
+               for p in (self.root / "docs/issues").glob("*.md") if p.name.startswith("T-")]
+        return sorted(ids, key=lambda x: int(x.split("-")[1]))[-1]
+
     def new_started(self, kind="hygiene", scope="src/**") -> str:
         code, out = self.wfk("new", "用例", "--scope", scope, "--kind", kind,
                              "--verify", "A1: {py} check.py")
@@ -455,6 +464,14 @@ class Base(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("wfk", out.lower())
 
+
+    def test_blocked_by_excuses_scope_overlap(self):
+        """显式串行（blocked_by）必须能通过批准，否则"加 blocked_by"这句协议是空话。"""
+        a = self.new_started(kind="hygiene", scope="src/**")
+        b = self.new_issue("B 改同一文件", scope="src/**")
+        self.patch_meta(b, blocked_by='["' + a + '"]')
+        code, out = self.wfk("approve", b)
+        self.assertEqual(code, 0, out)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

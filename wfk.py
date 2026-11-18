@@ -24,7 +24,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.5.0"   # 0.5 = 证据五件套：证据必须记录"哪一版 wfk 产出的"
+__version__ = "0.5.1"   # 0.5 = 证据五件套；0.5.1 = blocked_by 可豁免 scope 冲突
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -800,10 +800,17 @@ def cmd_approve(args, root, cfg):
     if kind == "engine" and pol.get("require_metric_for_engine", True) and not (m.get("moves_metric") or "").strip():
         die(f"{iss.id} 是 engine 类却没有 moves_metric —— 这条改动想让哪个指标动？"
             f"补 `moves_metric = \"<指标名>\"`（真的不动就写 kind=\"hygiene\"）")
-    # 批准 = 第二个 issue 真正进入并行的时刻，这里必须硬拦写作用域重叠
+    # 批准 = 第二个 issue 真正进入并行的时刻，这里必须硬拦写作用域重叠。
+    # 但**显式声明了串行的**（任一方 blocked_by 另一方）必须放行——否则协议里
+    # "加 blocked_by 串行"这句话根本执行不了（2026-11-18 实测：三条同改 new_actions.py
+    # 的 issue 互相锁死，只能靠手改工具）。
+    mine = list(m.get("blocked_by") or [])
     for o in load_issues(root, cfg):
         if o.id == iss.id or o.meta.get("status") not in ACTIVE:
             continue
+        theirs = list(o.meta.get("blocked_by") or [])
+        if o.id in mine or iss.id in theirs:
+            continue                      # 已声明串行，不算并行冲突
         ov = scope_overlap(iss.meta.get("write_scope", []), o.meta.get("write_scope", []))
         if ov:
             die(f"{iss.id} 与在飞的 {o.id} 写作用域重叠（{ov}）—— 串行：给 {iss.id} 加 blocked_by，或改 scope")
