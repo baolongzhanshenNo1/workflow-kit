@@ -473,5 +473,23 @@ class Base(unittest.TestCase):
         code, out = self.wfk("approve", b)
         self.assertEqual(code, 0, out)
 
+    def test_ledger_commit_does_not_invalidate_evidence(self):
+        """写账本不能让自己的证据过期——否则"填完证据就失效"是死循环。
+
+        2026-11-18 实测：EZI-0045 门禁全绿 → 工人补「决策记录/验证证据」并提交
+        → HEAD 变了 → g0/g1/g1.5/g2 全部作废，重跑再写又作废。
+        """
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.assertEqual(self.wfk("gate", iid, "g1", cwd=wt)[0], 0)
+        self.assertEqual(self.wfk("gate", iid, "status", cwd=wt)[0], 0)
+        ledger = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        ledger.write_text(ledger.read_text(encoding="utf-8") + "\n## 决策记录\n\n只改账本，不动代码。\n",
+                          encoding="utf-8")
+        self.commit_all("补账本正文")
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

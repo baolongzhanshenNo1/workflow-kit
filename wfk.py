@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.5.1"   # 0.5 = 证据五件套；0.5.1 = blocked_by 可豁免 scope 冲突
+__version__ = "0.5.2"   # 0.5.2 = 源码树指纹排除账本（写账本不再让证据过期）
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -95,9 +96,30 @@ def _g(repo: Path, *a: str) -> subprocess.CompletedProcess:
     )
 
 
-def commit_tree(repo: Path, rev: str = "HEAD") -> str:
-    r = _g(repo, "rev-parse", "--short=7", f"{rev}^{{tree}}")
-    return (r.stdout or "").strip() if r.returncode == 0 else "unknown"
+def commit_tree(repo: Path, rev: str = "HEAD", *, exclude: str = "") -> str:
+    """被测试的**源码树**指纹（0.5.2 起排除账本目录）。
+
+    为什么排除账本：证据要写进账本，而账本一提交 HEAD 就变、整棵树 hash 也变，
+    于是"填完证据就过期"——自己把自己锁死（2026-11-18 `EZI-0045` 实测，重跑三轮）。
+    账本是记录，不是被测对象；代码进库才算。
+    """
+    if not exclude:
+        r = _g(repo, "rev-parse", "--short=7", f"{rev}^{{tree}}")
+        return (r.stdout or "").strip() if r.returncode == 0 else "unknown"
+    r = _g(repo, "ls-tree", "-r", rev)
+    if r.returncode != 0:
+        return "unknown"
+    keep = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        path = parts[1].strip()
+        if path == exclude.rstrip("/") or path.startswith(exclude.rstrip("/") + "/"):
+            continue
+        keep.append(line)
+    blob = "\n".join(keep).encode("utf-8")
+    return hashlib.sha1(blob).hexdigest()[:7]
 
 
 def cfg_blob(repo: Path) -> str:
@@ -911,6 +933,11 @@ def load_issue_by_id(root, cfg, issue_id: str) -> Issue:
     die(f"账本里没有 {issue_id}")
 
 
+def tree_of(cfg: dict, repo: Path, rev: str = "HEAD") -> str:
+    """证据里记录的 `tree=` 必须全走这里：排除账本目录的源码树。"""
+    return commit_tree(repo, rev, exclude=str(cfg.get("issue_dir", "docs/issues")))
+
+
 def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str = "",
              template: str = "", tier: str = "") -> str:
     """跑一步门禁。返回 "pass" / "fail" / "skip"。
@@ -919,7 +946,7 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     等于"没验也算过"（E-04 的一条）。现在跳过会写一条 SKIP 证据，且不计入完成矩阵。
     """
     sha = short_sha(wt)
-    tree = commit_tree(wt)
+    tree = tree_of(cfg, wt)
     cfgid = cfg_blob(wt)
 
     def _skip(why: str) -> str:
@@ -1159,7 +1186,7 @@ def gate_preflight(cfg: dict, iss: "Issue", wt: Path) -> None:
 
 
 def show_status(iss: "Issue", cfg: dict, wt: Path) -> int:
-    head, tree = short_sha(wt), commit_tree(wt)
+    head, tree = short_sha(wt), tree_of(cfg, wt)
     kind = iss.meta.get("kind") or "unclassified"
     need = required_tiers(cfg, kind)
     print(f"{iss.id}  status={iss.meta.get('status')}  kind={kind}  HEAD=@{head} tree={tree}")
@@ -1212,7 +1239,7 @@ def cmd_gate(args, root, cfg):
     if not ok_all:
         print(f"{iss.id} gate 未通过；issue 状态不变")
         return 1
-    head, tree = short_sha(wt), commit_tree(wt)
+    head, tree = short_sha(wt), tree_of(cfg, wt)
     ok, missing, waived = compute_readiness(iss, gate_cfg, head, tree)
     for w in waived:
         print(f"[warn] {w}")
@@ -1323,7 +1350,7 @@ def cmd_merge(args, root, cfg):
         _br0 = m.get("branch") or f"feat/{iss.id}"
         try:
             _h = branch_sha(_rp0, _br0)
-            _ok, _miss, _ = compute_readiness(iss, cfg, _h, commit_tree(_rp0, _h))
+            _ok, _miss, _ = compute_readiness(iss, cfg, _h, tree_of(cfg, _rp0, _h))
         except SystemExit:
             _ok, _miss = False, []
         tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
@@ -1337,7 +1364,7 @@ def cmd_merge(args, root, cfg):
     # ── 合并闸（2026-11-18）：按**分支 HEAD** 重算完成矩阵，不信状态字段 ──
     # 以前只查 engine 的 G2，于是「g1 在旧提交上通过 → 补提交 → 直接合并」无人拦（E-03）。
     head = branch_sha(rp, branch)
-    tree = commit_tree(rp, head)
+    tree = tree_of(cfg, rp, head)
     ok, missing, waived = compute_readiness(iss, cfg, head, tree)
     if not ok:
         die(f"{iss.id} 合并前复核不通过（分支 HEAD @{head} tree={tree}）：\n  - "
