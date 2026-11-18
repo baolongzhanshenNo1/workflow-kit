@@ -1,0 +1,9 @@
+# 工具本体之外的运行时产物
+__pycache__/
+*.pyc
+*.bak-*
+.wf/
+# 看板 / 情景室是独立项目（186M 里 185M 是它们），不进这个仓
+board/
+situation-room/
+node_modules/

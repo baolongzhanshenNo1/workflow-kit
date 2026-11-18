@@ -1,0 +1,442 @@
+"""wfk 自测（随包分发，`wfk selftest` 一条命令跑完）。
+
+这些用例对应 2026-11-17 外部评审 + 复现发现的 P0 绕过：
+    E-01 脏工作区伪造证据        → test_dirty_tree_blocks_gate
+    E-02 工人自带尺子(删步骤)    → test_config_drift_requires_declaration / test_empty_tier_is_error
+    E-03 g1 证据过期仍能合并     → test_stale_evidence_blocks_merge
+    E-04 空矩阵/skip/单层通过    → test_empty_tier_is_error / test_skip_not_counted / test_single_tier_not_enough
+    E-05 scope/forbidden/tests   → test_scope_segments / test_audit_forbidden_and_tests
+    E-06 scan 漏 proposed        → test_scan_includes_proposed
+    N-1 缺模板抛 Traceback       → test_new_without_template_is_clean_error
+    N-2 review 理由阈值文案      → test_review_note_threshold
+    N-3 空列表关不掉视觉闸       → test_empty_list_disables_visual_gate
+
+每个用例在系统临时目录建一个真 git 仓库，用真 CLI 走完流程；不碰任何真实项目。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+WFK = Path(__file__).resolve().parents[1] / "wfk.py"
+
+CFG = """project = "st"
+id_prefix = "T"
+issue_dir = "docs/issues"
+
+[repos]
+main = {{ path = ".", default_branch = "main" }}
+
+[worktree]
+root = "{wt}"
+
+[policy]
+visual_required_for = ["engine"]
+required_tiers = {{ default = ["g1"], engine = ["g1", "g2"] }}
+
+[[gate.g1.steps]]
+name = "check"
+cmd = "{{py}} check.py"
+timeout = 120
+
+[forbidden]
+paths = ["tests/**", "credentials/**"]
+
+[[gate.g2.steps]]
+name = "render"
+cmd = "{{py}} render.py {{doc}}"
+timeout = 120
+"""
+
+CHECK = 'import pathlib, sys\nsys.exit(1 if "broken" in pathlib.Path("src/x.py").read_text() else 0)\n'
+RENDER = 'import sys\nsys.exit(0 if len(sys.argv) > 1 else 1)\n'
+
+TEMPLATE = """+++
+id = "T-0000"
+title = "模板"
+status = "proposed"
++++
+## 背景
+
+（待填）
+
+## 验收断言
+
+（待填）
+
+## 决策记录
+
+（开工时留空；关闭前必填。）
+
+## 验证证据
+
+（关闭前必填。）
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="wfkst-"))
+        self.root = self.tmp / "repo"
+        (self.root / "docs/issues").mkdir(parents=True)
+        (self.root / "src").mkdir()
+        (self.root / "src/x.py").write_text("# good\n", encoding="utf-8")
+        (self.root / "check.py").write_text(CHECK, encoding="utf-8")
+        (self.root / "render.py").write_text(RENDER, encoding="utf-8")
+        (self.root / ".gitignore").write_text(".wf/\n", encoding="utf-8")
+        (self.root / "docs/issues/_template.md").write_text(TEMPLATE, encoding="utf-8")
+        self._write_cfg()
+        self.git("init", "-q", "-b", "main")
+        self.git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
+        self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ── 工具 ──
+    def _write_cfg(self, extra: str = ""):
+        (self.root / "workflow.toml").write_text(
+            CFG.format(wt=(self.tmp / "wt").as_posix()) + extra, encoding="utf-8")
+
+    def git(self, *args, cwd=None) -> str:
+        return subprocess.run(["git", "-C", str(cwd or self.root), *args],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace").stdout.strip()
+
+    def commit_all(self, msg: str, cwd=None):
+        self.git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A", cwd=cwd)
+        self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", msg, cwd=cwd)
+
+    def wfk(self, *args, cwd=None) -> tuple[int, str]:
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("PYTHONPATH", None)
+        r = subprocess.run([sys.executable, str(WFK), *args],
+                           cwd=str(cwd or self.root), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+    def issue_meta(self, iid: str) -> dict:
+        for p in (self.root / "docs/issues").glob(f"{iid}-*.md"):
+            text = p.read_text(encoding="utf-8")
+            _, fm, body = text.split("+++", 2)
+            meta = tomllib.loads(fm)
+            meta["_body"] = body
+            return meta
+        raise AssertionError(f"找不到账本 {iid}")
+
+    def new_started(self, kind="hygiene", scope="src/**") -> str:
+        code, out = self.wfk("new", "用例", "--scope", scope, "--kind", kind,
+                             "--verify", "A1: {py} check.py")
+        self.assertEqual(code, 0, out)
+        iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        if kind == "engine":
+            self.patch_meta(iid, moves_metric='"clean43.pass_rate"')
+        code, out = self.wfk("approve", iid)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("start", iid, "--owner", "st")
+        self.assertEqual(code, 0, out)
+        return iid
+
+    def patch_meta(self, iid: str, **kv):
+        for p in (self.root / "docs/issues").glob(f"{iid}-*.md"):
+            text = p.read_text(encoding="utf-8")
+            for k, v in kv.items():
+                new = f"{k} = {v}"
+                if re.search(rf"^{k} = .*$", text, flags=re.M):
+                    text = re.sub(rf"^{k} = .*$", new, text, count=1, flags=re.M)
+                else:
+                    a, b, c = text.split("+++", 2)   # 只插在开头，别碰结尾那个 +
+                    text = a + "+++" + "\n" + new + b + "+++" + c
+            p.write_text(text, encoding="utf-8")
+
+    def wt(self, iid: str) -> Path:
+        return self.tmp / "wt" / f"main-{iid}"
+
+    # ── 用例 ──
+    def test_dirty_tree_blocks_gate(self):
+        """E-01：脏工作区不许跑门禁（否则 PASS 会被记到一个没修好的提交上）。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        (wt / "src/x.py").write_text("# broken\n", encoding="utf-8")
+        self.commit_all("broken", cwd=wt)
+        (wt / "src/x.py").write_text("# good\n", encoding="utf-8")   # 不提交
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("工作区不干净", out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_progress")
+
+    def test_empty_tier_is_error(self):
+        """E-04 / E-02：必需层没步骤 = 配置错误，不是 skip（删步骤不能换来绿灯）。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        cfg = (wt / "workflow.toml").read_text(encoding="utf-8")
+        (wt / "workflow.toml").write_text(
+            re.sub(r"\[\[gate\.g1\.steps\]\].*?(?=\n\[|\Z)", "", cfg, flags=re.S), encoding="utf-8")
+        self.commit_all("删掉 g1", cwd=wt)      # 提交，走"配置漂移"分支
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("配置", out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_progress")
+
+    def test_config_drift_requires_declaration(self):
+        """E-02：改了 workflow.toml 却没声明 → 拒绝；声明了才放行。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        cfg = (wt / "workflow.toml").read_text(encoding="utf-8")
+        (wt / "workflow.toml").write_text(cfg.replace('"check"', '"check2"'), encoding="utf-8")
+        self.commit_all("改配置", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("gate_config_change", out)
+        self.patch_meta(iid, gate_config_change='"测试：换步骤名"')
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+
+    def test_stale_evidence_blocks_merge(self):
+        """E-03：g1 在旧提交通过，补提交后 merge 必须拒绝。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        (wt / "src/x.py").write_text("# good\n# more\n", encoding="utf-8")
+        self.commit_all("再提交", cwd=wt)
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("g1", out)
+
+    def test_single_tier_not_enough(self):
+        """E-04：engine 类只跑 g2，不得进 in_review。"""
+        iid = self.new_started(kind="engine", scope="src/x.py")
+        wt = self.wt(iid)
+        (wt / "src/x.py").write_text("# good\n# a\n", encoding="utf-8")
+        self.commit_all("改一行", cwd=wt)
+        code, out = self.wfk("gate", iid, "g2", "--doc", str(self.root / "x.docx"), cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_progress")
+
+    def test_full_matrix_flips_to_in_review(self):
+        """正例：必需层齐 + 证据绑当前树 → in_review。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertIn("ready_for_merge = True", out)
+
+    def test_skip_not_counted(self):
+        """E-04：g2 缺 --doc 被 skip，不算 PASS（engine 类不得 ready）。"""
+        iid = self.new_started(kind="engine", scope="src/x.py")
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        code, out = self.wfk("gate", iid, "g2", cwd=wt)     # 不给 --doc
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("g2", out)
+
+    def test_empty_list_disables_visual_gate(self):
+        """N-3：`visual_required_for = []` 是"关掉"，不是"回落到 engine"。"""
+        sys.path.insert(0, str(WFK.parent))
+        import wfk  # noqa: PLC0415
+
+        self.assertEqual(wfk.policy_list({"policy": {"visual_required_for": []}},
+                                         "visual_required_for", ["engine"]), [])
+        self.assertEqual(wfk.policy_list({"policy": {}},
+                                         "visual_required_for", ["engine"]), ["engine"])
+        # end-to-end：engine 类但矩阵里不要 g2 → 只跑 g1 也能 ready
+        cfg = (self.root / "workflow.toml").read_text(encoding="utf-8")
+        (self.root / "workflow.toml").write_text(
+            cfg.replace('required_tiers = { default = ["g1"], engine = ["g1", "g2"] }',
+                        'required_tiers = { default = ["g1"], engine = ["g1"] }')
+               .replace('visual_required_for = ["engine"]', "visual_required_for = []"),
+            encoding="utf-8")
+        self.commit_all("关视觉闸")
+        iid = self.new_started(kind="engine", scope="src/x.py")
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+
+    def test_scope_segments(self):
+        """E-05：`src/**` 不吃 `src2/`；`*` 不跨目录。"""
+        sys.path.insert(0, str(WFK.parent))
+        import wfk  # noqa: PLC0415
+
+        self.assertTrue(wfk.path_matches("src/a.py", "src/**"))
+        self.assertFalse(wfk.path_matches("src2/a.py", "src/**"))
+        self.assertTrue(wfk.path_matches("tests/test_a.py", "tests/test_*.py"))
+        self.assertFalse(wfk.path_matches("tests/helper/a.py", "tests/test_*.py"))
+        self.assertIsNotNone(wfk.scope_overlap(["src/*/a.py"], ["src/x/*.py"]))
+        self.assertIsNone(wfk.scope_overlap(["src/foo/**"], ["src/foobar/**"]))
+
+    def test_audit_forbidden_and_tests(self):
+        """E-05：禁写路径与未授权改测试都必须红。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        (wt / "src/x.py").write_text("# good\n# b\n", encoding="utf-8")
+        (wt / "tests").mkdir(exist_ok=True)
+        (wt / "tests/test_new.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+        self.commit_all("改测试", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("allow_test_changes", out)
+
+    def test_authorized_tests_pass_even_if_forbidden(self):
+        """尺子自身回归：tests/** 在 [forbidden] 里，但 issue 已授权 → 不许再拦。
+
+        2026-11-18 实测（EZI-0042 工人撞到）：`[forbidden]` 分支不读 allow_test_changes，
+        于是"合法改测试的 issue"永远过不了审计——尺子逼人违规。
+        """
+        iid = self.new_started()
+        self.patch_meta(iid, allow_test_changes='"true"',
+                        test_change_reason='"新增回归用例，缺陷必须有守卫"')
+        wt = self.wt(iid)
+        (wt / "src/x.py").write_text("# good\n# c\n", encoding="utf-8")
+        (wt / "tests").mkdir(exist_ok=True)
+        (wt / "tests/test_new.py").write_text("def test_y():\n    assert True\n", encoding="utf-8")
+        self.commit_all("授权改测试", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+
+    def test_ledger_edits_are_not_out_of_scope(self):
+        """账本改动（决策记录 / 验证证据）不该被判越界。
+
+        2026-11-18 实测：`changed_files()` 会把 worktree 里的账本算进改动面，
+        而 write_scope 从不包含 docs/issues/**，于是"按协议写证据"变成违规。
+        """
+        iid = self.new_started()
+        wt = self.wt(iid)
+        (wt / "docs/issues").mkdir(parents=True, exist_ok=True)
+        (wt / "docs/issues" / f"{iid}-x.md").write_text("+++\nid = \"" + iid + "\"\n+++\n",
+                                                        encoding="utf-8")
+        self.commit_all("补账本", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+
+    def test_blocked_by_blocks_start(self):
+        """F-04：blocked_by 真的被读——依赖没完成不许开工。"""
+        code, out = self.wfk("new", "前置", "--scope", "src/a/**", "--kind", "hygiene",
+                             "--verify", "A1: {py} check.py")
+        first = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        code, out = self.wfk("new", "后继", "--scope", "src/b/**", "--kind", "hygiene",
+                             "--verify", "A1: {py} check.py")
+        second = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        self.wfk("block", second, "--by", first, "--reason", "等前置")
+        code, out = self.wfk("start", second, "--owner", "st")
+        self.assertEqual(code, 2, out)
+        self.assertIn("阻塞", out)
+
+    def test_drop_requires_reason(self):
+        code, out = self.wfk("new", "要丢的", "--scope", "src/c/**", "--kind", "hygiene",
+                             "--verify", "A1: {py} check.py")
+        iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        code, out = self.wfk("drop", iid)
+        self.assertNotEqual(code, 0)
+        code, out = self.wfk("drop", iid, "--reason", "重复，已被别的 issue 覆盖")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "dropped")
+
+    def test_scan_includes_proposed(self):
+        """E-06：巡检必须提醒"有待批准的"。"""
+        self.wfk("new", "待批准", "--scope", "src/d/**", "--kind", "hygiene",
+                 "--verify", "A1: {py} check.py")
+        code, out = self.wfk("scan", "--json")
+        data = json.loads(out[out.index("{"):])
+        self.assertTrue(data["awaiting_approval"], out)
+        self.assertIn("T-0001", data["awaiting_human"])
+
+    def test_new_without_template_is_clean_error(self):
+        """N-1：缺 _template.md 给一行可读错误，不抛 Traceback。"""
+        (self.root / "docs/issues/_template.md").unlink()
+        code, out = self.wfk("new", "无模板", "--scope", "src/e/**")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("_template.md", out)
+
+    def test_review_note_threshold(self):
+        """N-2：BLOCK 理由阈值与 help 文案一致（>=10 字）。"""
+        code, out = self.wfk("new", "盲评", "--scope", "src/f/**", "--kind", "hygiene",
+                             "--verify", "A1: {py} check.py")
+        iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        code, out = self.wfk("review", iid, "--verdict", "BLOCK", "--by", "x", "--note", "太短")
+        self.assertEqual(code, 2, out)
+        code, out = self.wfk("review", iid, "--verdict", "BLOCK", "--by", "x",
+                             "--note", "这个改动没有证明产物变好，需要补视觉证据")
+        self.assertEqual(code, 0, out)
+
+
+    def test_close_check_reads_branch_body(self):
+        """合并前的关闭检查必须看**分支上的**账本正文（主仓那份还是占位符）。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+        src = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        (wt / "docs/issues").mkdir(parents=True, exist_ok=True)
+        dst = wt / "docs/issues" / src.name
+        body = src.read_text(encoding="utf-8")
+        body = body.replace("（开工时留空；关闭前必填。）",
+                            "在扉页首段插入 pageBreakBefore，让封面与扉页各占一页，不动节结构。")
+        body = body.replace("（关闭前必填。）",
+                            "prod-p2 从 9.9KB 空页变成 67KB；渲染前 3 页无空白页。")
+        dst.write_text(body, encoding="utf-8")
+        self.commit_all("补账本正文", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)   # 新提交 → 证据要重跑
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+
+
+    def test_stats_fields_are_actually_fed(self):
+        """统计不能是空转：墙钟由 gate 记，回工由重开工记，盲评绑提交。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        meta = self.issue_meta(iid)
+        self.assertGreaterEqual(int(meta.get("cost_wall_min") or 0), 1, "gate 没记墙钟")
+        self.wfk("review", iid, "--verdict", "PASS", "--by", "blind-x",
+                 "--note", "证据支持断言，可合并")
+        meta = self.issue_meta(iid)
+        self.assertIn("@", meta.get("review", ""), "review 没绑提交")
+        self.assertEqual(len(meta.get("reviews") or []), 1)
+        # 回工：把状态退回 blocked 再开工一次（走 worktree 原地重试）
+        self.patch_meta(iid, status='"blocked"', blocked_reason='"模拟回工"')
+        code, out = self.wfk("start", iid, "--owner", "st2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(int(self.issue_meta(iid).get("rework") or 0), 1)
+
+
+    def test_tier_needs_every_step(self):
+        """一层里有一个步骤失败，整层不能算 OK。
+
+        2026-11-18 实测（EZI-0043 工人）：g0 = compileall PASS + tests-map FAIL，
+        矩阵却显示 g0 OK —— 通过步骤把失败步骤盖住了。
+        """
+        cfg_path = self.root / "workflow.toml"
+        cfg_path.write_text(
+            cfg_path.read_text(encoding="utf-8")
+            + '\n[[gate.g1.steps]]\nname = "always-fail"\n'
+              'cmd = "{py} -c \\"raise SystemExit(1)\\""\n',
+            encoding="utf-8")
+        self.commit_all("加一个必败步骤")
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 1, out)          # 层里有失败 → 非零
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_progress")
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("always-fail", out)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

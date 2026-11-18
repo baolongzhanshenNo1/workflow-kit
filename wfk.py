@@ -1,0 +1,1833 @@
+#!/usr/bin/env python3
+"""wfk — issue 驱动工作流的机械层（worktree / gate / 账本）。
+
+设计约束：
+- 只用标准库（tomllib），任何装了 Python 3.11+ 的机器都能直接跑。
+- 账本 = docs/issues/*.md 的 TOML front-matter（+++ ... +++），文件即真相。
+- 项目差异全部来自 workflow.toml；本文件不出现任何项目专有路径。
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import date
+from pathlib import Path
+
+import tomllib
+
+__version__ = "0.4.0"   # 0.4 = 2026-11-18 可信度加固（证据四件套 / 完成矩阵 / 改动面审计 / 尺子体检 G3）
+
+STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
+ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
+FM = "+++"
+LOCK_TTL = 180  # 秒；超过这个心跳年龄视为僵尸锁
+
+# 账本分类（2026-11-17）：产品的进步、尺子的进步、流程的进步必须能分开数。
+KINDS = ["engine", "measure", "process", "hygiene", "unclassified"]
+
+# 断言可执行化（2026-11-17）：`verification` 每条必须是 `A<n>: <命令>`，或
+# `A<n>: MANUAL: by=<谁> how=<怎么判>`。命令按首个 token 判定；占位符见 run_step。
+CMD_TOKENS = {
+    "{py}", "{kit}", "python", "python3", "pytest", "node", "npm", "pnpm", "yarn",
+    "npx", "tsc", "cargo", "go", "dotnet", "pwsh", "powershell", "bash", "sh",
+    "grep", "rg", "git", "make", "just", "uv", "curl",
+}
+ASSERT_RE = re.compile(r"^\s*A(\d+)\s*[:：]\s*(.+)$", re.S)
+
+# 可信度加固（2026-11-18）：证据必须绑定「被测试的树 + 用过的尺子」。
+# 背景：外部评审 + 本人复现的三条 P0 绕过——脏工作区伪造 PASS、工人自带尺子、
+# 旧证据过期仍被合并闸接受。细节见 docs/改造方向-2026-11-17.md。
+CFG_FILE = "workflow.toml"
+
+
+def policy_cfg(cfg: dict) -> dict:
+    return cfg.get("policy", {}) or {}
+
+
+def policy_list(cfg: dict, key: str, default: list[str]) -> list[str]:
+    """取 policy 里的列表：**键不存在**才用默认值，显式写 `[]` 表示关掉。
+
+    旧实现 `pol.get(k) or ["engine"]` 把空列表当"没配"，导致 `visual_required_for = []`
+    关不掉视觉闸（交接 N-3 / F-05，2026-11-17 复现）。
+    """
+    pol = policy_cfg(cfg)
+    if key not in pol:
+        return list(default)
+    v = pol[key]
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v]
+    return [str(x) for x in v]
+
+
+def required_tiers(cfg: dict, kind: str) -> list[str]:
+    """完成矩阵：默认 g0/g1/g1.5，engine 再加 g2。空层不是 skip，是配置错误。"""
+    rt = policy_cfg(cfg).get("required_tiers")
+    if not isinstance(rt, dict):
+        rt = {}
+    out = [str(t) for t in (rt.get("default") or ["g0", "g1", "g1.5"])]
+    for t in (rt.get(kind or "unclassified") or []):
+        if str(t) not in out:
+            out.append(str(t))
+    return out
+
+
+def tier_steps(cfg: dict, tier: str) -> list[dict]:
+    """TOML 里 g1.5 只能写成 [[gate.g1_5.steps]]。"""
+    return ((cfg.get("gate") or {}).get(tier.replace(".", "_")) or {}).get("steps") or []
+
+
+def _g(repo: Path, *a: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.quotepath=false", *a],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, check=False,
+    )
+
+
+def commit_tree(repo: Path, rev: str = "HEAD") -> str:
+    r = _g(repo, "rev-parse", "--short=7", f"{rev}^{{tree}}")
+    return (r.stdout or "").strip() if r.returncode == 0 else "unknown"
+
+
+def cfg_blob(repo: Path) -> str:
+    """实际被使用的 workflow.toml 内容 hash（含未提交改动）。"""
+    if not (repo / CFG_FILE).is_file():
+        return "none"
+    r = _g(repo, "hash-object", CFG_FILE)
+    return (r.stdout or "").strip()[:7] if r.returncode == 0 else "?"
+
+
+def validate_verification(items) -> list[str]:
+    """逐条检查验收断言是否可执行；返回问题列表（空=合格）。"""
+    problems: list[str] = []
+    for raw in items or []:
+        m = ASSERT_RE.match(str(raw))
+        if not m:
+            problems.append(f"缺 A<编号>: 前缀 → {str(raw)[:60]}")
+            continue
+        body = m.group(2).strip()
+        if body.upper().startswith("MANUAL:"):
+            low = body.lower()
+            if "by=" not in low or "how=" not in low:
+                problems.append(f"A{m.group(1)} 的 MANUAL 必须同时给 by= 与 how= → {body[:60]}")
+            continue
+        words = body.split()
+        token = words[0].strip("`") if words else ""
+        if token not in CMD_TOKENS:
+            problems.append(f"A{m.group(1)} 绑定不了可跑命令（首词 '{token}'）→ {body[:60]}")
+    return problems
+
+
+def short_sha(repo: Path) -> str:
+    r = _git(repo, "rev-parse", "--short=7", "HEAD")
+    return (r.stdout or "").strip() if r.returncode == 0 else "unknown"
+
+
+def branch_sha(repo: Path, branch: str) -> str:
+    """分支尖端的短 sha。合并前的视觉证据要绑它，而不是主仓 HEAD。"""
+    r = _git(repo, "rev-parse", "--short=7", branch)
+    if r.returncode != 0:
+        die(f"取不到分支 {branch} 的提交号（分支不存在？先 wfk start）")
+    return (r.stdout or "").strip()
+
+
+def gate_evidence(iss: "Issue", tier: str = "", sha: str = "") -> list[str]:
+    """取账本里的门禁证据；可按层（g0/g1/g1.5/g2）与提交号过滤。"""
+    out = []
+    for e in iss.meta.get("evidence") or []:
+        s = str(e)
+        if not s.startswith("G:"):
+            continue
+        if tier and not s.startswith(f"G:{tier}:"):
+            continue
+        if sha and f"@{sha}" not in s:
+            continue
+        out.append(s)
+    return out
+
+
+# ────────────────────────── 项目发现与配置 ──────────────────────────
+
+
+def find_root(start: Path) -> Path:
+    cur = start.resolve()
+    for p in [cur, *cur.parents]:
+        if (p / "workflow.toml").is_file():
+            return main_worktree(p)
+    die("找不到 workflow.toml —— 请在项目仓库内执行（worktree 内调用会自动解析回主工作区）。")
+
+
+def main_worktree(p: Path) -> Path:
+    """在 linked worktree 里发现配置时，回退到主工作区：账本、venv、锁都必须只有一份。"""
+    r = subprocess.run(
+        ["git", "-C", str(p), "rev-parse", "--git-common-dir"], capture_output=True, text=True
+    )
+    if r.returncode != 0:
+        return p
+    common = Path(r.stdout.strip())
+    if not common.is_absolute():
+        common = (p / common).resolve()
+    main = common.parent
+    if (main / "workflow.toml").is_file() and main != p:
+        return main
+    return p
+
+
+def load_cfg(root: Path) -> dict:
+    p = root / CFG_FILE
+    try:
+        with open(p, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        die(f"{p} 不存在 —— 请在项目根写 workflow.toml")
+    except tomllib.TOMLDecodeError as exc:
+        die(f"{p} 解析失败：{exc}\n"
+            f"  常见原因：Windows 路径的反斜杠没转义 —— 写正斜杠（E:/wt/x）或双反斜杠。")
+    for key in ("project", "issue_dir"):
+        if key not in cfg:
+            die(f"workflow.toml 缺少必填字段 {key}")
+    cfg.setdefault("id_prefix", "ISS")
+    cfg.setdefault("repos", {"main": {"path": ".", "default_branch": "main"}})
+    cfg.setdefault("worktree", {})
+    cfg["worktree"].setdefault("root", str(root.parent / "_wt"))
+    return cfg
+
+
+def repo_path(root: Path, cfg: dict, key: str) -> Path:
+    repos = cfg["repos"]
+    if key not in repos:
+        die(f"未知 repo '{key}'；workflow.toml 里只有：{', '.join(repos)}")
+    p = Path(repos[key]["path"])
+    return (root / p).resolve() if not p.is_absolute() else p
+
+
+def default_branch(cfg: dict, key: str) -> str:
+    return cfg["repos"][key].get("default_branch", "main")
+
+
+def venv_python(root: Path) -> str:
+    for cand in (root / ".venv/Scripts/python.exe", root / ".venv/bin/python"):
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
+# ────────────────────────── issue 读写 ──────────────────────────
+
+
+def toml_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    return '"' + toml_escape(str(v)) + '"'
+
+
+def dump_front_matter(meta: dict) -> str:
+    lines = [FM]
+    for k, v in meta.items():
+        lines.append(f"{k} = {toml_value(v)}")
+    lines.append(FM)
+    return "\n".join(lines)
+
+
+def parse_issue(path: Path) -> tuple[dict, str]:
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith(FM):
+        die(f"{path.name} 缺少 {FM} front-matter")
+    _, fm, body = text.split(FM, 2)
+    meta = tomllib.loads(fm)
+    return meta, body
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """原子落盘 + 重解析自检。
+
+    `Issue.save` 原来直接 write_text：进程在中途被杀会留下截断账本，
+    而账本是唯一真相。现在写临时文件 → fsync → os.replace，写完再解析一遍。
+    保留原文件的换行风格（账本有的是 CRLF），避免每次保存都整个文件翻掉。
+    """
+    old = path.read_text(encoding="utf-8") if path.is_file() else ""
+    nl = "\r\n" if "\r\n" in old else "\n"
+    data = text.replace("\r\n", "\n")
+    if nl != "\n":
+        data = data.replace("\n", nl)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        parse_issue(path)
+    except Exception as exc:  # noqa: BLE001
+        die(f"账本写入后解析失败（{path.name}）：{exc}")
+
+
+class Issue:
+    def __init__(self, path: Path):
+        self.path = path
+        self.meta, self.body = parse_issue(path)
+
+    @property
+    def id(self) -> str:
+        return self.meta.get("id", self.path.stem.split("-")[0])
+
+    def save(self, meta=None, body=None):
+        if meta is not None:
+            self.meta = meta
+        if body is not None:
+            self.body = body
+        self.meta["updated"] = date.today().isoformat()
+        _atomic_write(self.path, dump_front_matter(self.meta) + "\n" + self.body.lstrip("\n"))
+
+    def section(self, title: str) -> str:
+        """取正文中 '## <title>' 到下一个 '## ' 之间的内容。"""
+        m = re.search(rf"^##\s+{re.escape(title)}\s*$(.*?)(?=^##\s+|\Z)", self.body, re.M | re.S)
+        return (m.group(1) if m else "").strip()
+
+
+def load_issues(root: Path, cfg: dict) -> list[Issue]:
+    d = root / cfg["issue_dir"]
+    if not d.is_dir():
+        return []
+    out = []
+    for p in sorted(d.glob("*.md")):
+        if p.name in ("README.md", "_template.md") or p.name.startswith("_"):
+            continue
+        try:
+            out.append(Issue(p))
+        except Exception as e:  # 坏账本要吵，不能静默跳过
+            print(f"[warn] 解析失败 {p.name}: {e}", file=sys.stderr)
+    return out
+
+
+def bad_issues(root: Path, cfg: dict) -> list[str]:
+    """返回无法解析的账本文件名列表（供 new/approve 等前置检查用）。"""
+    d = root / cfg["issue_dir"]
+    bad: list[str] = []
+    if not d.is_dir():
+        return bad
+    for p in sorted(d.glob("*.md")):
+        if p.name in ("README.md", "_template.md") or p.name.startswith("_"):
+            continue
+        try:
+            Issue(p)
+        except Exception as e:  # noqa: BLE001
+            bad.append(f"{p.name}（{e}）")
+    return bad
+
+
+def slugify(title: str) -> str:
+    s = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "-", title.strip())
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s[:48] or "issue"
+
+
+def next_id(root: Path, cfg: dict) -> str:
+    """下一个编号。**按文件名保号**：解析失败的账本也要占住自己的编号。
+
+    2026-11-17 实测事故：`EZI-0037` 账本 front-matter 里 `worktree` 路径反斜杠没转义
+    → `load_issues` 只 warn 不中止 → `next_id` 看不到 0037 → `wfk new` 又发了一个
+    `EZI-0037`，仓库里出现两条同号账本。编号来自文件名，坏账本同样占用。
+    """
+    prefix = cfg["id_prefix"]
+    d = root / cfg["issue_dir"]
+    mx = 0
+    if d.is_dir():
+        pat = re.compile(rf"{re.escape(prefix)}-(\d+)")
+        for p in d.glob("*.md"):
+            m = pat.match(p.name)
+            if m:
+                mx = max(mx, int(m.group(1)))
+    for iss in load_issues(root, cfg):  # 兜底：文件名不规范但 id 字段正确
+        m = re.fullmatch(rf"{re.escape(prefix)}-(\d+)", iss.id)
+        if m:
+            mx = max(mx, int(m.group(1)))
+    return f"{prefix}-{mx + 1:04d}"
+
+
+# ────────────────────────── 锁 ──────────────────────────
+
+
+def lock_dir(root: Path) -> Path:
+    d = root / ".wf" / "locks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class Lock:
+    def __init__(self, root: Path, resource: str, issue: str):
+        self.path = lock_dir(root) / f"{resource}.lock"
+        self.resource, self.issue = resource, issue
+        self._stop = threading.Event()
+        self.held = False
+
+    def _payload(self) -> dict:
+        return {
+            "resource": self.resource,
+            "issue": self.issue,
+            "pid": os.getpid(),
+            "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "local",
+            "acquired_at": self._acquired,
+            "heartbeat_at": time.time(),
+        }
+
+    def acquire(self) -> None:
+        if self.path.exists():
+            try:
+                cur = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:
+                cur = {}
+            age = time.time() - float(cur.get("heartbeat_at") or 0)
+            if age < LOCK_TTL and cur.get("issue") != self.issue:
+                die(
+                    f"资源 '{self.resource}' 被 {cur.get('issue', '?')} 持有 "
+                    f"（心跳 {int(age)}s 前，pid {cur.get('pid')}）。不要等，记 blocked。"
+                )
+            if age >= LOCK_TTL:
+                print(f"[warn] 回收僵尸锁 {self.resource}（心跳 {int(age)}s 未更新）", file=sys.stderr)
+        self._acquired = time.time()
+        self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
+        self.held = True
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def _beat(self) -> None:
+        while not self._stop.wait(30):
+            try:
+                self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                return
+
+    def release(self) -> None:
+        self._stop.set()
+        if self.held and self.path.exists():
+            try:
+                self.path.unlink()
+            except Exception:
+                pass
+        self.held = False
+
+
+def live_locks(root: Path) -> list[dict]:
+    out = []
+    for p in sorted(lock_dir(root).glob("*.lock")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            d = {"resource": p.stem, "issue": "?", "heartbeat_at": 0}
+        d["age_s"] = int(time.time() - float(d.get("heartbeat_at") or 0))
+        out.append(d)
+    return out
+
+
+# ────────────────────────── worktree / 改动文件 ──────────────────────────
+
+
+def wt_path(root: Path, cfg: dict, repo: str, issue_id: str) -> Path:
+    return Path(cfg["worktree"]["root"]).resolve() / f"{repo}-{issue_id}"
+
+
+def changed_files(wt: Path, base: str) -> list[str]:
+    def run(args):
+        r = subprocess.run(
+            ["git", "-C", str(wt), "-c", "core.quotepath=false", *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        return r.stdout if r.returncode == 0 else ""
+
+    files = set()
+    # 起点必须是 merge-base，且**优先本地 base 分支**：这个仓库从不 push 主干，
+    # origin/app-mode 是几个月前的陈旧引用——用它算 merge-base 会把整段历史都算进改动面
+    # （实测拿到 200 个文件，测试选择直接跑偏）。
+    mb = ""
+    for ref in (base, f"origin/{base}"):
+        mb = run(["merge-base", ref, "HEAD"]).strip()
+        if mb:
+            break
+    if mb:
+        for line in run(["diff", "--name-only", mb, "HEAD"]).splitlines():
+            if line.strip():
+                files.add(line.strip())
+    for line in run(["status", "--porcelain"]).splitlines():
+        if not line.strip():
+            continue
+        p = line[3:].strip()
+        if " -> " in p:
+            p = p.split(" -> ", 1)[1]
+        files.add(p.strip('"'))
+    return sorted(files)
+
+
+def worktree_dirty(wt: Path, ignore_prefixes: tuple[str, ...] = ()) -> list[str]:
+    """工作区里不干净的文件（忽略账本目录与 .wf）。"""
+    st = _g(wt, "status", "--porcelain")
+    out = []
+    for line in st.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        p = line[3:].strip()
+        if " -> " in p:
+            p = p.split(" -> ", 1)[1]
+        p = p.strip('"')
+        if any(p == pre.rstrip("/") or p.startswith(pre) for pre in ignore_prefixes):
+            continue
+        out.append(p)
+    return sorted(set(out))
+
+
+def config_drift(wt: Path, base: str) -> bool:
+    """当前分支（合并基点到 HEAD）是否改过 workflow.toml。"""
+    if not (wt / CFG_FILE).is_file():
+        return False
+    r = _g(wt, "diff", "--quiet", f"{base}...HEAD", "--", CFG_FILE)
+    return r.returncode == 1
+
+
+def _parts(s: str) -> list[str]:
+    return [p for p in s.replace("\\", "/").strip().strip("/").split("/") if p]
+
+
+def _match_parts(parts: list[str], pats: list[str]) -> bool:
+    if not pats:
+        return not parts
+    if pats[0] == "**":
+        return any(_match_parts(parts[i:], pats[1:]) for i in range(len(parts) + 1))
+    if not parts:
+        return False
+    return fnmatch.fnmatchcase(parts[0], pats[0]) and _match_parts(parts[1:], pats[1:])
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """路径 segment 级匹配。
+
+    2026-11-18 重写：旧实现 `f.startswith(s.rstrip("*/"))` 让 `src/**` 吃到 `src2/a.py`
+    （假阳性，Codex F-13 实测），而 `src/*/a.py` 与 `src/x/*.py` 的真重叠漏报。
+    现在 `**` 跨目录、`*` 只吃单段，与使用者直觉一致。
+    """
+    return _match_parts(_parts(path), _parts(pattern))
+
+
+def match_any(path: str, patterns: list[str]) -> bool:
+    return any(path_matches(path, p) for p in patterns or [])
+
+
+def scope_match(files: list[str], scopes: list[str]) -> list[str]:
+    return [f for f in files if match_any(f, scopes)]
+
+
+def _witness(pattern: str) -> str:
+    """给一个模式造一条"见证路径"，用来互测两个 scope 是否可能重叠。"""
+    parts = []
+    for p in _parts(pattern):
+        if p == "**":
+            parts.extend(["x", "y"])
+        else:
+            parts.append(p.replace("*", "x").replace("?", "x"))
+    return "/".join(parts) or "x"
+
+
+def audit_changes(iss: "Issue", files: list[str], cfg: dict) -> list[str]:
+    """改动面审计：write_scope 越界 / 禁写路径 / tests 未授权。
+
+    协议里写了很多"不许"，但工具以前一条都不读（Codex F-03）。现在 gate 与 merge
+    各审计一次——这是把"README 说不许"变成"工具会拒绝"的最小落点。
+    """
+    if not files:
+        return []
+    problems: list[str] = []
+    # 账本必须能在 worktree 里改（决策记录 / 验证证据），它不是代码改动。
+    # 2026-11-18 实测：不剔除会让"按协议写证据"的 issue 被判越界，等于尺子逼人违规。
+    idir = str(cfg.get("issue_dir", "docs/issues")).rstrip("/")
+    files = [f for f in files if not (f == idir or f.startswith(idir + "/"))]
+    if not files:
+        return []
+    tdir = (cfg.get("tests") or {}).get("default", "tests")
+    cfg_declared = bool((iss.meta.get("gate_config_change") or "").strip())
+    allow = str(iss.meta.get("allow_test_changes", "")).strip().lower() in ("true", "1", "yes")
+
+    def _excused(f: str) -> bool:
+        """已被其它显式机制放行的文件，不再按通用禁写规则拦。"""
+        if cfg_declared and f == CFG_FILE:
+            return True      # 门禁配置：走「声明 + 合并签字」
+        if allow and path_matches(f, f"{tdir}/**"):
+            return True      # 测试：走 allow_test_changes 授权（tests 常在 [forbidden] 里）
+        return False
+
+    scope = list(iss.meta.get("write_scope") or [])
+    if scope:
+        out = [f for f in files if not match_any(f, scope) and not _excused(f)]
+        if out:
+            problems.append("越界改动（不在 write_scope）：" + ", ".join(out[:8]))
+    forb = list((cfg.get("forbidden") or {}).get("paths") or [])
+    hits = [f for f in files if match_any(f, forb) and not _excused(f)]
+    if hits:
+        problems.append("命中禁写路径：" + ", ".join(hits[:8]))
+    tfiles = [f for f in files if path_matches(f, f"{tdir}/**")]
+    if tfiles and not allow:
+        problems.append("改动了测试但 issue 未授权（补 allow_test_changes = true 与 "
+                        "test_change_reason = \"<为什么必须改测试>\"）：" + ", ".join(tfiles[:8]))
+    return problems
+
+
+def expand(root: Path, wt: Path, pattern: str) -> list[str]:
+    """把 "tests/test_latex*.py" 展开成真实存在的相对路径（相对 worktree）。"""
+    return [str(p.relative_to(wt)).replace("\\", "/") for p in sorted(wt.glob(pattern))]
+
+
+def pick_tests(root: Path, cfg: dict, wt: Path, files: list[str]) -> str:
+    tcfg = cfg.get("tests", {})
+    default = tcfg.get("default", "tests")
+    picked: list[str] = []
+    for entry in tcfg.get("map", []):
+        if scope_match(files, [entry["scope"]]):
+            for pat in entry.get("tests", []):
+                picked.extend(expand(root, wt, pat))
+    if picked:
+        return " ".join(sorted(set(picked)))
+    # 映射没命中就是全量。**不要**再加关键词兜底：那会挑出一批与改动无关的测试。
+    # 实测过一次：改的是 cli.py / api/agent_loop.py / pipeline/*，兜底选出 18 个 equation 测试
+    # 跑出 115 passed 的假绿，真正的改动面一条都没测。
+    print(f"[tests] 路径映射未命中（{len(files)} 个改动文件）→ 跑全部测试", file=sys.stderr)
+    return default
+
+
+# ────────────────────────── 子命令 ──────────────────────────
+
+
+def cmd_new(args, root, cfg):
+    bad = bad_issues(root, cfg)
+    if bad:
+        die("账本里有无法解析的文件，先修好再发号（否则会重号）：\n  - "
+            + "\n  - ".join(bad))
+    tid = next_id(root, cfg)
+    meta = {
+        "id": tid,
+        "title": args.title,
+        "status": "proposed",
+        "kind": getattr(args, "kind", None) or "unclassified",
+        "repo": args.repo,
+        "branch": "",
+        "worktree": "",
+        "write_scope": args.scope or [],
+        "blocked_by": args.blocked_by or [],
+        "budget_tokens": args.budget,
+        "cost_tokens": 0,
+        "cost_wall_min": 0,
+        "rework": 0,
+        "moves_metric": getattr(args, "moves_metric", "") or "",
+        "expected_delta": "",
+        "visual_skipped_by": "",
+        "gate_config_change": "",
+        "gate_config_approved_by": "",
+        "allow_test_changes": "",
+        "test_change_reason": "",
+        "review": "",
+        "owner": "",
+        "created": date.today().isoformat(),
+        "updated": date.today().isoformat(),
+        "verification": args.verify or [],
+        "evidence": [],
+    }
+    tpath = root / cfg["issue_dir"] / "_template.md"
+    if not tpath.is_file():
+        die(f"缺少 {tpath.relative_to(root).as_posix()} —— 这是新建账本的正文模板，"
+            f"从已有项目复制一份（含「背景/验收断言/触达路径/验证方式」五段）再用 wfk new。")
+    tmpl = tpath.read_text(encoding="utf-8")
+    _, _, body = tmpl.split(FM, 2)
+    body = body.replace("EZI-0000", tid).replace("EZI-XXXX", tid)
+    out = root / cfg["issue_dir"] / f"{tid}-{slugify(args.title)}.md"
+    out.write_text(dump_front_matter(meta) + "\n" + body.lstrip("\n"), encoding="utf-8")
+    print(f"created {out.relative_to(root)}  kind={meta['kind']}")
+    if meta["kind"] == "unclassified":
+        print("  [next] 在 front-matter 补 kind = engine|measure|process|hygiene —— approve 会拦 unclassified")
+    if meta["write_scope"]:
+        conflicts = find_conflicts(load_issues(root, cfg), include_proposed=True)
+        for a, b, sc in conflicts:
+            if tid in (a, b):
+                print(f"[conflict] {a} × {b} 写作用域重叠：{sc} —— 并行前必须串行或改 scope")
+    return 0
+
+
+def scope_overlap(a_scopes: list[str], b_scopes: list[str]) -> str | None:
+    """两个 write_scope 是否可能覆盖同一文件（保守：能证明不相交才算安全）。"""
+    for sa in a_scopes or []:
+        for sb in b_scopes or []:
+            if match_any(_witness(sa), [sb]) or match_any(_witness(sb), [sa]):
+                return f"{sa} ↔ {sb}"
+    return None
+
+
+def find_conflicts(issues: list[Issue], include_proposed: bool = False) -> list[tuple[str, str, str]]:
+    out = []
+    pool = ACTIVE | ({"proposed"} if include_proposed else set())
+    act = [i for i in issues if i.meta.get("status") in pool]
+    for i in range(len(act)):
+        for j in range(i + 1, len(act)):
+            a, b = act[i], act[j]
+            ov = scope_overlap(a.meta.get("write_scope", []), b.meta.get("write_scope", []))
+            if ov:
+                out.append((a.id, b.id, ov))
+    return out
+
+
+def cmd_list(args, root, cfg):
+    issues = load_issues(root, cfg)
+    if args.status:
+        issues = [i for i in issues if i.meta.get("status") in args.status]
+    if args.json:
+        rows = [
+            {
+                "id": i.id,
+                "status": i.meta.get("status"),
+                "repo": i.meta.get("repo"),
+                "owner": i.meta.get("owner") or "",
+                "blocked_by": i.meta.get("blocked_by") or [],
+                "write_scope": i.meta.get("write_scope") or [],
+                "worktree": bool(i.meta.get("worktree")) and Path(i.meta["worktree"]).exists(),
+                "title": i.meta.get("title", ""),
+            }
+            for i in sorted(issues, key=lambda x: x.id)
+        ]
+        print(json.dumps({"project": cfg["project"], "issues": rows}, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not issues:
+        print("（账本为空）")
+        return 0
+    w = max(len(i.id) for i in issues)
+    for i in sorted(issues, key=lambda x: x.id):
+        m = i.meta
+        owned = f" @{m['owner']}" if m.get("owner") else ""
+        print(f"{i.id:<{w}}  {m.get('status','?'):<11} {m.get('repo','?'):<5} {m.get('title','')}{owned}")
+    return 0
+
+
+def cmd_scan(args, root, cfg):
+    issues = load_issues(root, cfg)
+    conflicts = find_conflicts(issues)
+    locks = live_locks(root)
+    stale = [
+        i.id
+        for i in issues
+        if i.meta.get("status") == "in_progress"
+        and (not i.meta.get("worktree") or not Path(i.meta["worktree"]).exists())
+    ]
+    # 待决策 = 待批准(proposed) + 待验收(in_review)。以前漏了 proposed，
+    # 而巡检器最重要的职责就是提醒"有一条等你点头"（Codex F-16 / E-06）。
+    awaiting_approval = [i.id for i in issues if i.meta.get("status") == "proposed"]
+    awaiting_review = [i.id for i in issues if i.meta.get("status") == "in_review"]
+    awaiting = awaiting_approval + awaiting_review
+    orphan_locks = [l for l in locks if l.get("age_s", 0) > LOCK_TTL]
+    kinds: dict[str, int] = {}
+    for i in issues:
+        k = i.meta.get("kind") or "unclassified"
+        kinds[k] = kinds.get(k, 0) + 1
+    merged_no_visual = sorted(
+        i.id for i in issues
+        if i.meta.get("status") == "merged" and (i.meta.get("kind") or "unclassified") in
+        set(policy_list(cfg, "visual_required_for", ["engine"]))
+        and not gate_evidence(i, tier="g2")
+    )
+    payload = {
+        "project": cfg["project"],
+        "awaiting_human": sorted(awaiting),
+        "awaiting_approval": sorted(awaiting_approval),
+        "awaiting_review": sorted(awaiting_review),
+        "stale": sorted(stale),
+        "conflicts": sorted([f"{a}×{b}:{s}" for a, b, s in conflicts]),
+        "locks": sorted([f"{l['resource']}@{l.get('issue')}" for l in locks if l.get("age_s", 0) <= LOCK_TTL]),
+        "orphan_locks": sorted([l["resource"] for l in orphan_locks]),
+        "in_flight": sorted([i.id for i in issues if i.meta.get("status") == "in_progress"]),
+        "blocked": sorted([i.id for i in issues if i.meta.get("status") == "blocked"]),
+        "kinds": dict(sorted(kinds.items())),
+        "merged_engine_without_visual": merged_no_visual,
+    }
+    if args.json:  # 必须确定性：不含时钟，monitor 才能靠"输出变了"唤醒
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"待你决策 {len(payload['awaiting_human'])}: " + (", ".join(payload["awaiting_human"]) or "-"))
+    print(f"在跑     {len(payload['in_flight'])}: " + (", ".join(payload["in_flight"]) or "-"))
+    print(f"卡住     {len(payload['blocked']) + len(payload['stale'])}: "
+          + (", ".join(payload["blocked"] + payload["stale"]) or "-"))
+    if conflicts:
+        print("写作用域冲突:")
+        for a, b, s in conflicts:
+            print(f"  {a} × {b}: {s}")
+    for l in orphan_locks:
+        print(f"[warn] 僵尸锁 {l['resource']} 心跳已 {l['age_s']}s 未更新（issue {l.get('issue')}）")
+    return 0
+
+
+def cmd_approve(args, root, cfg):
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    if m.get("status") not in ("proposed", "blocked"):
+        die(f"{iss.id} 状态是 {m.get('status')}，只有 proposed/blocked 可以批准")
+    if not iss.meta.get("write_scope"):
+        die(f"{iss.id} 没有 write_scope —— 批准前必须先把写作用域写清楚")
+    if not iss.meta.get("verification"):
+        die(f"{iss.id} 没有可执行验收断言（verification）—— 批准前必须补")
+    pol = policy_cfg(cfg)
+    if pol.get("require_executable_assertions", True):
+        bad = validate_verification(iss.meta.get("verification"))
+        if bad:
+            die(f"{iss.id} 的验收断言不合格（写不出命令 = 需求没想清楚）：\n  - "
+                + "\n  - ".join(bad)
+                + "\n  合法形状：`A1: {py} -m pytest -q tests/test_x.py` 或 `A2: MANUAL: by=我 how=看渲染图标题是否居中`")
+    kind = (m.get("kind") or "unclassified").strip()
+    if kind not in KINDS:
+        die(f"{iss.id} 的 kind='{kind}' 不合法，只能是：{', '.join(KINDS)}")
+    if pol.get("require_kind", True) and kind == "unclassified":
+        die(f"{iss.id} 没有分类（kind）—— 批准前在 front-matter 补一行："
+            f"kind = \"engine|measure|process|hygiene\"（engine=改产品，measure=修尺子）")
+    if kind == "engine" and pol.get("require_metric_for_engine", True) and not (m.get("moves_metric") or "").strip():
+        die(f"{iss.id} 是 engine 类却没有 moves_metric —— 这条改动想让哪个指标动？"
+            f"补 `moves_metric = \"<指标名>\"`（真的不动就写 kind=\"hygiene\"）")
+    # 批准 = 第二个 issue 真正进入并行的时刻，这里必须硬拦写作用域重叠
+    for o in load_issues(root, cfg):
+        if o.id == iss.id or o.meta.get("status") not in ACTIVE:
+            continue
+        ov = scope_overlap(iss.meta.get("write_scope", []), o.meta.get("write_scope", []))
+        if ov:
+            die(f"{iss.id} 与在飞的 {o.id} 写作用域重叠（{ov}）—— 串行：给 {iss.id} 加 blocked_by，或改 scope")
+    m["status"] = "approved"
+    iss.save(meta=m)
+    print(f"{iss.id} → approved（可以 wfk start）")
+    return 0
+
+
+def check_blockers(iss: "Issue", root: Path, cfg: dict) -> None:
+    """开工前检查 blocked_by：依赖没做完就不许 start。"""
+    ids = list(iss.meta.get("blocked_by") or [])
+    if not ids:
+        return
+    st = {i.id: i.meta.get("status") for i in load_issues(root, cfg)}
+    undone = [x for x in ids if st.get(x) not in ("merged", "dropped", None)]
+    missing = [x for x in ids if x not in st]
+    if missing:
+        die(f"{iss.id} 的 blocked_by 里有不存在的 issue：" + ", ".join(missing))
+    if undone:
+        die(f"{iss.id} 还有未完成的阻塞项：" + ", ".join(f"{x}={st.get(x)}" for x in undone)
+            + f"\n  依赖完成后再 start；或用 wfk unblock {iss.id} 显式解开。")
+
+
+def cmd_start(args, root, cfg):
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    if m.get("status") not in ("approved", "in_progress", "blocked"):
+        die(f"{iss.id} 状态是 {m.get('status')}，只有 approved 才能开工（你确认过再改状态）")
+    check_blockers(iss, root, cfg)
+    repo = m.get("repo", "main")
+    rp = repo_path(root, cfg, repo)
+    branch = m.get("branch") or f"feat/{iss.id}"
+    wt = wt_path(root, cfg, repo, iss.id)
+    retry = False
+    if wt.exists():
+        # 上次 bootstrap 失败留下的 worktree：允许原地重试，不许无声复用（那会掩盖半装好的环境）
+        if m.get("status") == "blocked" and (wt / ".git").exists():
+            retry = True
+            print(f"[retry] worktree 已存在（上次 bootstrap 失败），重跑 bootstrap：{wt}")
+        else:
+            die(f"worktree 已存在：{wt}（要重建先 wfk finish 或手工 git worktree remove）")
+    base = default_branch(cfg, repo)
+    if not retry:
+        r = subprocess.run(
+            ["git", "-C", str(rp), "worktree", "add", "-b", branch, str(wt), base],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            die(f"git worktree add 失败：{r.stderr.strip()}")
+    if m.get("status") in ("in_progress", "blocked"):
+        # 回工自增（2026-11-18）：以前 rework 永远 0，"回工率"是假的。
+        # 口径：非首次开工（含 bootstrap 失败后的原地重试）= 一次回工。
+        m["rework"] = int(m.get("rework") or 0) + 1
+        print(f"[rework] {iss.id} 第 {m['rework']} 次回工")
+    m.update({"status": "in_progress", "branch": branch, "worktree": str(wt),
+              "owner": args.owner or os.environ.get("WF_OWNER", "")})
+    iss.save(meta=m)
+    (wt / ".wf").mkdir(exist_ok=True)
+    (wt / ".wf" / "issue.json").write_text(json.dumps({"id": iss.id, "path": str(iss.path)}, ensure_ascii=False), encoding="utf-8")
+    # gitignored 的运行时数据不会跟过来（output/ 里几千个样张），缺了它们全量会假红。
+    # 用 junction 指回主仓：worktree 里能读，写也落在同一处（与既有测试的绝对路径行为一致）。
+    for link in cfg.get("worktree", {}).get("links", []):
+        target = (root / link).resolve()
+        dst = wt / Path(link).name
+        if dst.exists() or not target.exists():
+            continue
+        r = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(dst), str(target)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        print(f"[link] {dst.name} → {target}" + ("" if r.returncode == 0 else "（失败，可手动建）"))
+    for step in cfg.get("bootstrap", {}).get("steps", []):
+        if step.get("when_scope") and not scope_match(m.get("write_scope", []), step["when_scope"]):
+            continue
+        # bootstrap 失败必须中止（以前不检查返回值，start 照样返回 0，
+        # 工人进到一个依赖没装好的 worktree，之后的失败全算到代码头上——Codex F-02）
+        if run_step(root, cfg, wt, iss, step) == "fail":
+            m["status"] = "blocked"
+            m["blocked_reason"] = f"bootstrap 失败：{step['name']}"
+            iss.save(meta=m)
+            die(f"bootstrap 步骤 {step['name']} 失败，worktree 已建但不可用：{wt}\n"
+                f"  日志：.wf/gate/{iss.id}-{step['name']}.log\n"
+                f"  修好后重跑：wfk start {iss.id} --owner <你>（会原地重试 bootstrap）")
+    ports = cfg.get("runtime", {}).get("ports", [])
+    if ports:
+        print(f"[ports] 本 worktree 独占端口：{ports[0]}（本地服务）")
+    print(f"worktree {wt}\nbranch   {branch}")
+    print(f"下一步：cd {wt}  → wfk gate {iss.id} g0")
+    return 0
+
+
+def load_issue_by_id(root, cfg, issue_id: str) -> Issue:
+    for i in load_issues(root, cfg):
+        if i.id.lower() == issue_id.lower():
+            return i
+    die(f"账本里没有 {issue_id}")
+
+
+def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str = "",
+             template: str = "", tier: str = "") -> str:
+    """跑一步门禁。返回 "pass" / "fail" / "skip"。
+
+    2026-11-18：**skip 不再等于 pass**。以前缺 --doc 时直接 return True，
+    等于"没验也算过"（E-04 的一条）。现在跳过会写一条 SKIP 证据，且不计入完成矩阵。
+    """
+    sha = short_sha(wt)
+    tree = commit_tree(wt)
+    cfgid = cfg_blob(wt)
+
+    def _skip(why: str) -> str:
+        print(f"  skip {step['name']}（{why}）")
+        ev = iss.meta.setdefault("evidence", [])
+        line = f"G:{tier or 'gate'}:{step['name']} SKIP reason={why} @{sha} cfg={cfgid}"
+        if line not in ev:
+            ev.append(line)
+            iss.save(meta=iss.meta)
+        return "skip"
+
+    scope = iss.meta.get("write_scope", [])
+    if step.get("when_scope") and not scope_match(scope, step["when_scope"]):
+        return _skip(f"不涉及 {step['when_scope']}")
+    cmd = step["cmd"]
+    if "{doc}" in cmd and not doc:
+        return _skip("需要 --doc")
+    if "{template}" in cmd and not template:
+        return _skip("需要 --template")
+    files = changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main"))) if wt.exists() else []
+    tests_sel = pick_tests(root, cfg, wt, files) if "{tests}" in cmd else ""
+    # 全量在 worktree 里会假红（缺 gitignored 样张、缺按 ROOT.parent 解析的兄弟仓库），
+    # 所以当某步展开成「全部测试」时改在主仓跑——但仅当分支已合入默认分支，
+    # 否则等于拿主仓的旧代码跑出门禁绿（比不跑更危险）。
+    base_dir = wt
+    if tests_sel and tests_sel == cfg.get("tests", {}).get("default", "tests") \
+            and cfg.get("gate", {}).get("full_suite_in") == "main":
+        repo_key = iss.meta.get("repo", "main")
+        rp = repo_path(root, cfg, repo_key)
+        branch = iss.meta.get("branch") or f"feat/{iss.id}"
+        merged = subprocess.run(
+            ["git", "-C", str(rp), "-c", "core.quotepath=false",
+             "merge-base", "--is-ancestor", branch, default_branch(cfg, repo_key)],
+            capture_output=True,
+        ).returncode == 0
+        if merged:
+            base_dir = rp
+            print("  [cwd] 该步骤展开为全部测试，且分支已合入默认分支 → 改在主仓跑")
+        else:
+            print("  [warn] 该步骤是全部测试，但分支未合入默认分支：worktree 里跑全量会因缺样张/兄弟仓库假红")
+    # 含空格的路径（D:\Microsoft VS Code Projects\...）在 shell=True 下必须带引号
+    cmd = (
+        cmd.replace("{py}", f'"{venv_python(root)}"')
+        .replace("{tests}", tests_sel)
+        .replace("{doc}", f'"{doc}"')
+        .replace("{template}", f'"{template}"')
+        .replace("{issue}", f'"{iss.path}"')
+        .replace("{id}", iss.id)
+        .replace("{wt}", f'"{wt}"')
+        .replace("{root}", f'"{root}"')
+    )
+    cwd = base_dir / step["cwd"] if step.get("cwd") else base_dir
+    lock = None
+    if step.get("serial"):
+        lock = Lock(root, step["serial"], iss.id)
+        lock.acquire()
+    started = time.time()
+    print(f"  run  {step['name']}: {cmd}")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=step.get("timeout") or None,
+        )
+        out = (r.stdout or "") + (r.stderr or "")
+        ok = r.returncode == 0
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else ""
+        ok = False
+    finally:
+        if lock:
+            lock.release()
+    dur = int(time.time() - started)
+    # 成本自记账（2026-11-18）：以前 cost_wall_min 永远 0，stats 的中位墙钟是摆设。
+    # 门禁本来就测得到每步耗时，这里按秒累加、展示按分钟取整。
+    iss.meta["cost_wall_min"] = int(iss.meta.get("cost_wall_min") or 0) + max(1, round(dur / 60))
+    logdir = root / ".wf" / "gate"
+    logdir.mkdir(parents=True, exist_ok=True)
+    log = logdir / f"{iss.id}-{step['name']}.log"
+    header = (f"# tier={tier or '-'} step={step['name']} commit={sha} tree={tree} "
+              f"cfg={cfgid} exit={0 if ok else 1} dur={dur}s\n")
+    log.write_text(header + f"$ {cmd}\n\n{out}", encoding="utf-8")
+    tail = "\n".join(out.strip().splitlines()[-12:])
+    print(f"  {'PASS' if ok else 'FAIL'} ({dur}s) → {log.relative_to(root)}")
+    if tail:
+        print("    " + tail.replace("\n", "\n    "))
+    ev = iss.meta.setdefault("evidence", [])
+    # 证据格式（2026-11-18）：commit + tree + clean + cfg 四件套，合并闸按它复核。
+    # 老格式（只有 @sha）不再被认作有效证据——补提交/脏树都会被它掩盖。
+    common = f"@{sha} tree={tree} cfg={cfgid} log={log.relative_to(root).as_posix()}"
+    if ok:
+        line = f"G:{tier or 'gate'}:{step['name']} PASS {dur}s clean=yes {common}"
+    else:
+        line = f"G:{tier or 'gate'}:{step['name']} FAIL {dur}s {common}"
+    if line not in ev:
+        ev.append(line)
+        iss.save(meta=iss.meta)
+    return "pass" if ok else "fail"
+
+
+def evidence_valid(line: str, head: str, tree: str) -> bool:
+    """一条证据是否对「这个提交的这棵树」有效。"""
+    return (f"@{head}" in line and " PASS " in line
+            and "clean=yes" in line and f"tree={tree}" in line)
+
+
+EVIDENCE_RE = re.compile(r"^G:([^:]+):(.+?) (PASS|FAIL|SKIP)\b")
+
+
+def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tuple[str, list[str]]:
+    """**逐步骤**判定一层是否完成。返回 (ok|incomplete, problems)。
+
+    2026-11-18 修：以前一层里只要有**任意一条** PASS 就算过，于是
+    「compileall PASS + tests-map FAIL」会显示 g0 OK —— 一层里的失败步骤被通过步骤掩盖
+    （EZI-0043 工人实测撞到）。现在要求该层配置的**每个步骤**都有当前树上的 PASS。
+    """
+    steps = tier_steps(cfg, tier)
+    if not steps:
+        return "incomplete", [f"{tier}：配置里没有步骤（空层不能当绿灯）"]
+    recs: dict[str, list[tuple[str, str]]] = {}
+    for line in gate_evidence(iss, tier=tier, sha=head):
+        m = EVIDENCE_RE.match(line)
+        if not m:
+            continue
+        name, kind = m.group(2), m.group(3)
+        if kind != "SKIP" and not (f"tree={tree}" in line and "clean=yes" in line):
+            continue          # 旧格式 / 别的树的证据不算
+        recs.setdefault(name, []).append((kind, line))
+    problems: list[str] = []
+    for s in steps:
+        name = s.get("name") or "?"
+        got = recs.get(name) or []
+        if any(k == "PASS" for k, _ in got):
+            continue
+        if any(k == "SKIP" and "不涉及" in line for k, line in got):
+            continue          # when_scope 主动跳过 = 本条 issue 不涉及该步骤，允许
+        if any(k == "FAIL" for k, _ in got):
+            problems.append(f"{tier}/{name}：失败（FAIL @{head}）")
+        elif any(k == "SKIP" for k, _ in got):
+            problems.append(f"{tier}/{name}：被跳过（缺 --doc/--template），不计入完成")
+        else:
+            problems.append(f"{tier}/{name}：缺 @{head} 的有效证据（未跑 / 已过期 / 来自脏树）")
+    return ("ok" if not problems else "incomplete"), problems
+
+
+def compute_readiness(iss: "Issue", cfg: dict, head: str, tree: str):
+    """完成矩阵：**每一层的每个步骤**都要有「当前 HEAD + 当前树 + 干净」的 PASS。
+
+    返回 (ok, missing[说明], waived[说明])。merge 与 gate 共用这一处判断。
+    """
+    kind = iss.meta.get("kind") or "unclassified"
+    need = required_tiers(cfg, kind)
+    visual_kinds = policy_list(cfg, "visual_required_for", ["engine"])
+    missing: list[str] = []
+    waived: list[str] = []
+    for tier in need:
+        state, problems = tier_state(iss, cfg, tier, head, tree)
+        if state == "ok":
+            continue
+        if tier == "g2" and kind in visual_kinds and (iss.meta.get("visual_skipped_by") or "").strip():
+            waived.append(f"{iss.id} 无 @{head} 的完整 G2 证据，{iss.meta['visual_skipped_by']} 已签字跳过——汇报里必须写明")
+            continue
+        missing.extend(problems)
+    return (not missing), missing, waived
+
+
+def _section_of(body: str, title: str) -> str:
+    m = re.search(rf"^##\s+{re.escape(title)}\s*$(.*?)(?=^##\s+|\Z)", body, re.M | re.S)
+    return (m.group(1) if m else "").strip()
+
+
+def validate_close_text(body: str) -> list[str]:
+    """按正文文本判「能不能关」。"""
+    problems: list[str] = []
+    decision = _section_of(body, "决策记录")
+    evidence = _section_of(body, "验证证据")
+    if not decision or len(decision) < 20 or decision.startswith("（"):
+        problems.append("「决策记录」为空或过短（<20 字）")
+    if not evidence or evidence.startswith("（"):
+        problems.append("「验证证据」为空")
+    return problems
+
+
+def validate_close(iss: "Issue") -> list[str]:
+    """关闭前必须齐的正文（合并前就要查，避免"代码进了主干、账本关不掉"）。"""
+    return validate_close_text(iss.body)
+
+
+def gate_preflight(cfg: dict, iss: "Issue", wt: Path) -> None:
+    """门禁前置：状态 / 干净树 / 配置漂移 / 改动面审计。任何一条不过都不许跑。"""
+    m = iss.meta
+    if m.get("status") not in ("in_progress", "in_review"):
+        # in_review 也允许：补提交后旧证据失效，必须能重跑刷新（否则卡死）。
+        die(f"{iss.id} 状态是 {m.get('status')}，门禁只能在 in_progress / in_review 上跑（先 wfk start）")
+    if not wt.exists():
+        die(f"{iss.id} 的 worktree 不存在：{wt}")
+    base = default_branch(cfg, m.get("repo", "main"))
+    ignore = (str(cfg.get("issue_dir", "docs/issues")).rstrip("/") + "/", ".wf/")
+    dirty = worktree_dirty(wt, ignore)
+    if dirty:
+        die("工作区不干净，门禁拒绝执行（证据必须对应一棵确定的树）：\n  - "
+            + "\n  - ".join(dirty[:10])
+            + "\n  处理：git -C <worktree> commit / stash；探针写到 D:/Hermes/cache/scratch 而不是仓库里。")
+    if config_drift(wt, base):
+        why = (m.get("gate_config_change") or "").strip()
+        if not why:
+            die(f"本分支改了 {CFG_FILE} 但没有声明。\n"
+                f"  这是刻意的摩擦：门禁配置就是尺子，尺子不能被测方悄悄改。\n"
+                f"  要改就写进账本 front-matter：gate_config_change = \"<为什么改>\"，"
+                f"合并时还要 gate_config_approved_by 签字。")
+        print(f"[cfg] 分支改了 {CFG_FILE}（已声明：{why[:40]}）")
+    problems = audit_changes(iss, changed_files(wt, base), cfg)
+    if problems:
+        die("改动面审计不通过：\n  - " + "\n  - ".join(problems))
+
+
+def show_status(iss: "Issue", cfg: dict, wt: Path) -> int:
+    head, tree = short_sha(wt), commit_tree(wt)
+    kind = iss.meta.get("kind") or "unclassified"
+    need = required_tiers(cfg, kind)
+    print(f"{iss.id}  status={iss.meta.get('status')}  kind={kind}  HEAD=@{head} tree={tree}")
+    ok, missing, waived = compute_readiness(iss, cfg, head, tree)
+    for tier in need:
+        state, problems = tier_state(iss, cfg, tier, head, tree)
+        steps = [s.get("name", "?") for s in tier_steps(cfg, tier)]
+        mark = "OK  " if state == "ok" else "--  "
+        print(f"  {mark}{tier:<5} 步骤={len(steps)}（{', '.join(steps)}）")
+        for p in problems:
+            print(f"         · {p}")
+    for w in waived:
+        print(f"  WAIVE {w}")
+    print(f"ready_for_merge = {ok}")
+    return 0 if ok else 2
+
+
+TIER_RE = re.compile(r"^g\d+(\.\d+)?$")
+
+
+def cmd_gate(args, root, cfg):
+    if args.tier and args.tier != "status" and not TIER_RE.match(args.tier):
+        die(f"未知门禁层 '{args.tier}'：只接受 g0/g1/g1.5/g2/g3… 或 status")
+    iss = load_issue_by_id(root, cfg, args.id)
+    # 门禁用「被测分支自己的」workflow.toml：改配置的 issue 才能验证自己。
+    # 但配置漂移会被 preflight 拦下并要求声明 + 签字（见 gate_preflight）。
+    wt = Path(iss.meta.get("worktree") or root)
+    gate_cfg = load_cfg(wt) if (wt / CFG_FILE).is_file() else cfg
+    if gate_cfg is not cfg:
+        print(f"[cfg] 使用 worktree 的 workflow.toml（{wt.name}）")
+    if args.tier == "status":
+        return show_status(iss, gate_cfg, wt)
+    gate_preflight(gate_cfg, iss, wt)
+    kind = iss.meta.get("kind") or "unclassified"
+    tiers = [args.tier] if args.tier else required_tiers(gate_cfg, kind)
+    ok_all = True
+    for tier in tiers:
+        steps = tier_steps(gate_cfg, tier)
+        if not steps:
+            die(f"[{tier}] 没有配置任何步骤 —— 空门禁不能当绿灯（这是配置错误，不是 skip）")
+        print(f"[{tier}] {iss.id}")
+        for step in steps:
+            res = run_step(root, gate_cfg, wt, iss, step, args.doc or "",
+                           getattr(args, "template", "") or "", tier=tier)
+            if res == "fail":
+                ok_all = False
+                break
+        if not ok_all:
+            break
+    if not ok_all:
+        print(f"{iss.id} gate 未通过；issue 状态不变")
+        return 1
+    head, tree = short_sha(wt), commit_tree(wt)
+    ok, missing, waived = compute_readiness(iss, gate_cfg, head, tree)
+    for w in waived:
+        print(f"[warn] {w}")
+    if not ok:
+        print(f"{iss.id} 步骤都过了，但完成矩阵还缺（不翻状态）：")
+        for x in missing:
+            print(f"  - {x}")
+        print(f"  看矩阵：wfk gate {iss.id} status")
+        return 0
+    if iss.meta.get("status") == "in_progress":
+        iss.meta["status"] = "in_review"
+        iss.save(meta=iss.meta)
+        print(f"{iss.id} → in_review（矩阵齐：{' / '.join(tiers)}）")
+    else:
+        print(f"{iss.id} 矩阵齐（状态已是 {iss.meta.get('status')}）")
+    return 0
+
+
+def cmd_verify(args, root, cfg):
+    """跑「全量验证」步骤（如 12 对语料 + 全量 pytest），日志落盘并给出可粘贴摘要。
+
+    与 gate 的区别：gate 属于单个 issue 的准入门槛（会翻状态）；verify 是合并后/定时跑的
+    全局健康检查，不绑定 issue、不翻任何状态，只回答"现在到底几分"。
+    """
+    steps = list(cfg.get("verify", {}).get("steps", []))
+    if args.only:
+        want = {s.strip() for s in args.only.split(",") if s.strip()}
+        steps = [s for s in steps if s.get("name") in want]
+    if not steps:
+        print("[verify] workflow.toml 里没有 [[verify.steps]]（或 --only 没命中）")
+        return 2
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    outdir = root / ".wf" / "verify"
+    outdir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for step in steps:
+        name = step.get("name") or "step"
+        cmd = (
+            step["cmd"]
+            .replace("{py}", f'"{venv_python(root)}"')
+            .replace("{root}", f'"{root}"')
+            .replace("{ts}", ts)
+        )
+        env = dict(os.environ)
+        for k, v in (step.get("env") or {}).items():
+            if v == "":
+                env.pop(k, None)
+            else:
+                env[k] = str(v)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        log = outdir / f"{ts}-{name}.log"
+        ok_exit = step.get("ok_exit", [0])
+        print(f"[verify] {name}: {cmd}")
+        t0 = time.time()
+        with open(log, "w", encoding="utf-8", errors="replace") as fh:
+            rc = subprocess.run(
+                cmd, shell=True, cwd=str(root), stdin=subprocess.DEVNULL,
+                stdout=fh, stderr=subprocess.STDOUT, env=env,
+            ).returncode
+        dur = time.time() - t0
+        passed = rc in ok_exit
+        results.append({"name": name, "rc": rc, "ok": passed, "dur": dur, "log": log})
+        print(f"[verify] {name}: {'PASS' if passed else 'FAIL'} rc={rc} {dur:.1f}s → {log}")
+
+    ok_all = all(r["ok"] for r in results)
+    print("\n===== 摘要（可直接粘进账本/STATE）=====")
+    for r in results:
+        tail = []
+        try:
+            for line in Path(r["log"]).read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip():
+                    tail.append(line.rstrip())
+        except OSError:
+            pass
+        keep = tail[-3:]
+        print(f"- {r['name']}: {'PASS' if r['ok'] else 'FAIL'}（{r['dur']:.1f}s）")
+        for line in keep:
+            print(f"    {line}")
+    print(f"\n日志目录：{outdir}")
+    return 0 if ok_all else 1
+
+
+def _git(rp: Path, *args: str):
+    """跑 git；stdin=DEVNULL 防止任何交互式提问把进程挂住。
+
+    core.quotepath=false 必须带：否则中文文件名会被转义成 \\345\\210\\240 形式，
+    路径比较全部失效（实测踩过）。
+    """
+    return subprocess.run(
+        ["git", "-C", str(rp), "-c", "core.quotepath=false", *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, check=False,
+    )
+
+
+def cmd_merge(args, root, cfg):
+    """合并 issue 分支，并自动解决账本文件的合并冲突。
+
+    背景：`wfk start` / `wfk gate` 会改写**主仓**账本（状态、owner、evidence），
+    而工人在自己分支里也改同一份 md（决策记录、验证证据），直接 git merge 必冲突。
+    本命令固定口径：front-matter 取主仓（保住门禁证据），正文取分支（保住工人的决策与自检）。
+    """
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    if m.get("status") != "in_review":
+        # 顺手把缺哪层打出来：只报"状态不对"会让人以为跑一次 gate 就行
+        _rp0 = repo_path(root, cfg, m.get("repo", "main"))
+        _br0 = m.get("branch") or f"feat/{iss.id}"
+        try:
+            _h = branch_sha(_rp0, _br0)
+            _ok, _miss, _ = compute_readiness(iss, cfg, _h, commit_tree(_rp0, _h))
+        except SystemExit:
+            _ok, _miss = False, []
+        tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
+        die(f"{iss.id} 状态是 {m.get('status')}，不能合并（应在 in_review）。{tip}"
+            f"\n  看矩阵：wfk gate {iss.id} status")
+    branch = m.get("branch") or f"feat/{iss.id}"
+    repo_key = m.get("repo", "main")
+    rp = repo_path(root, cfg, repo_key)
+    base = default_branch(cfg, repo_key)
+
+    # ── 合并闸（2026-11-18）：按**分支 HEAD** 重算完成矩阵，不信状态字段 ──
+    # 以前只查 engine 的 G2，于是「g1 在旧提交上通过 → 补提交 → 直接合并」无人拦（E-03）。
+    head = branch_sha(rp, branch)
+    tree = commit_tree(rp, head)
+    ok, missing, waived = compute_readiness(iss, cfg, head, tree)
+    if not ok:
+        die(f"{iss.id} 合并前复核不通过（分支 HEAD @{head} tree={tree}）：\n  - "
+            + "\n  - ".join(missing)
+            + f"\n  补齐：wfk gate {iss.id} <层>；看矩阵：wfk gate {iss.id} status")
+    for w in waived:
+        print(f"[warn] {w}")
+
+    # 配置漂移：改了尺子就必须有人签字（工人不能自审）
+    wt = Path(m.get("worktree") or root)
+    if config_drift(wt, base):
+        stat = _git(rp, "diff", "--stat", f"{base}...{branch}", "--", CFG_FILE).stdout.strip()
+        print(f"[cfg-drift] 本分支修改了 {CFG_FILE}：\n{stat}")
+        why = (m.get("gate_config_change") or "").strip()
+        approver = (m.get("gate_config_approved_by") or "").strip()
+        if not why:
+            die(f"{iss.id} 改了门禁配置却没有 gate_config_change 说明")
+        print(f"[cfg-drift] 声明：{why[:60]}")
+        if not approver:
+            die(f"{iss.id} 改了门禁配置，但没有 gate_config_approved_by —— "
+                f"需要用户签字才能合并（尺子不能被测方自己改）")
+        print(f"[cfg-drift] 已由 {approver} 签字")
+
+    # 关闭检查前移：避免"代码已进主干、账本却关不掉"。
+    # 注意判定对象是**分支上的账本正文**：工人写的是他分支里那份，
+    # 主仓这份要等 merge 才被"正文取分支"覆盖（2026-11-18 实测踩过：
+    # 拿主仓占位符判定 → 合法交付被判"决策记录为空"）。
+    rel = None
+    try:
+        rel = iss.path.relative_to(rp).as_posix()
+    except ValueError:
+        pass
+    close_body = iss.body
+    if rel:
+        r_show = _git(rp, "show", f"{branch}:{rel}")
+        if r_show.returncode == 0 and r_show.stdout.startswith(FM):
+            try:
+                close_body = r_show.stdout.split(FM, 2)[2]
+            except IndexError:
+                pass
+    close_problems = validate_close_text(close_body)
+    if close_problems:
+        die(f"{iss.id} 关闭检查未过（先补齐再合并）：\n  - " + "\n  - ".join(close_problems))
+
+    rel_issue = None
+    try:
+        rel_issue = iss.path.relative_to(rp).as_posix()
+    except ValueError:
+        pass
+
+    # 1) 主仓只允许账本文件脏（start/gate 会写它）；别的脏东西一律拒绝。
+    #    未跟踪文件（?? 开头的构建产物、build-delta/ 之类）不拦合并——它们不影响 merge 结果。
+    st = _git(rp, "status", "--porcelain")
+    dirty = [
+        line[3:].strip()
+        for line in st.stdout.splitlines()
+        if line.strip() and not line.startswith("??")
+    ]
+    # 账本目录下的脏文件都算"账本类"：finish 写 merged_sha、gate 写证据都会让它变脏，
+    # 挡在合并前面只会逼人手工 commit（2026-11-18 实测：合并 0043 时被 0042 的账本挡住）。
+    idir = str(cfg.get("issue_dir", "docs/issues")).rstrip("/")
+    # 账本可能是"未跟踪"（仓库第一条 issue、或新账本还没进过版本库）；
+    # `dirty` 为了放过构建垃圾已经滤掉了 ??，这里单独扫一遍，别漏掉未跟踪的账本。
+    ledger_dirty = []
+    for line in st.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        p = line[3:].strip().strip('"')
+        if " -> " in p:
+            p = p.split(" -> ", 1)[1].strip().strip('"')
+        if p == rel_issue or p.startswith(idir + "/"):
+            ledger_dirty.append(p)
+    stray = [d for d in dirty if d not in ledger_dirty]
+    if stray:
+        die("主仓有未提交改动，先处理：" + ", ".join(stray[:6]))
+    # 账本必须在合并前入账：它既可能是"改动过的已跟踪文件"，也可能是
+    # "全新未跟踪文件"（仓库第一条 issue）。两种都要 git add，否则 merge 会因为
+    # "untracked working tree files would be overwritten" 直接失败（2026-11-18 自测撞到）。
+    if ledger_dirty:
+        for f in ledger_dirty:
+            _git(rp, "add", "--", f)
+        staged = _git(rp, "diff", "--cached", "--name-only", "--", idir).stdout.strip()
+        if staged:
+            r = _git(rp, "commit", "-q", "-m", f"chore(ledger): {iss.id} 账本入账（状态/证据/merged_sha）")
+            if r.returncode != 0:
+                die("提交账本失败：" + (r.stderr or r.stdout))
+            print(f"[ledger] {len(ledger_dirty)} 个账本文件已入账")
+
+    # 2) 必须在默认分支上合
+    cur = _git(rp, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if cur != base:
+        die(f"主仓当前在 {cur}，不是 {base}；切过去再合")
+
+    res = _git(rp, "merge", "--no-ff", branch, "-m", f"merge: {iss.id} {m.get('title', '')}".strip())
+    if res.returncode == 0:
+        print(f"{iss.id} 已合并（{branch} → {base}）")
+        print(f"下一步：wfk finish {iss.id} --merged --cleanup")
+        return 0
+
+    # 3) 自动解决：冲突只发生在账本文件时
+    conflicted = [
+        c.strip().strip('"')
+        for c in _git(rp, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+        if c.strip()
+    ]
+    if not rel_issue or conflicted != [rel_issue]:
+        print(res.stdout or "", res.stderr or "")
+        die(f"合并失败，冲突文件：{conflicted or '(未知)'}；代码冲突必须人工处理，本命令只解账本冲突")
+
+    # 必须从 index 阶段取版本——工作区那份带 <<<<<<< 标记，tomllib 直接炸（实测踩过）
+    def _stage(n: int) -> str:
+        return _git(rp, "show", f":{n}:{rel_issue}").stdout
+
+    ours, theirs = _stage(2), _stage(3)
+    if not ours.startswith(FM) or not theirs.startswith(FM):
+        die("取不到 index 阶段的账本版本（:2:/:3:）")
+    _a, fm_ours, _body_ours = ours.split(FM, 2)
+    _b, _fm_theirs, body_theirs = theirs.split(FM, 2)
+    try:
+        meta_ours = tomllib.loads(fm_ours)
+        meta_theirs = tomllib.loads(_fm_theirs)
+    except Exception as e:
+        die(f"账本 front-matter 解析失败：{e}")
+    # write_scope 取并集：分支里补过的写作用域不能被主仓那侧覆盖掉（EZI-0006 实测）
+    scope = list(meta_ours.get("write_scope") or [])
+    for s in (meta_theirs.get("write_scope") or []):
+        if s not in scope:
+            scope.append(s)
+    if scope:
+        meta_ours["write_scope"] = scope
+    iss.path.write_text(
+        dump_front_matter(meta_ours) + "\n" + body_theirs.lstrip("\n"), encoding="utf-8"
+    )
+    _git(rp, "add", rel_issue)
+    r = _git(rp, "commit", "-q", "--no-edit")
+    if r.returncode != 0:
+        die("提交合并失败：" + (r.stderr or r.stdout))
+    print(f"{iss.id} 已合并；账本冲突已按「front-matter 取主仓 / 正文取分支」解决")
+    print(f"下一步：wfk finish {iss.id} --merged --cleanup")
+    return 0
+
+
+def cmd_finish(args, root, cfg):
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    problems = validate_close(iss)
+    if m.get("status") not in ("in_review", "merged"):
+        problems.append(f"状态是 {m.get('status')}，应当是 in_review（gate 通过后）")
+    if problems:
+        print(f"{iss.id} 拒绝关闭：")
+        for p in problems:
+            print(f"  - {p}")
+        return 1
+    if not args.merged:
+        print(f"{iss.id} 检查通过。合并后执行：wfk finish {iss.id} --merged")
+        print(f"  合并方式：git -C {repo_path(root, cfg, m.get('repo', 'main'))} merge --no-ff {m.get('branch')}")
+        return 0
+    # 关门之前必须确认代码真的在默认分支上：曾经出现过 `merge` 因主仓脏而失败、
+    # 紧接着 `finish --merged` 照样把状态改成 merged 并删掉 worktree 的事故——
+    # 账本说合并了，代码却没进去，分支还留在那里。状态是真相，就得先验真相。
+    _rp = repo_path(root, cfg, m.get("repo", "main"))
+    _branch = m.get("branch") or ""
+    _base = default_branch(cfg, m.get("repo", "main"))
+    if not _branch:
+        print(f"{iss.id} 拒绝关闭：账本没有 branch 字段，无法确认代码已合并")
+        return 1
+    _anc = subprocess.run(
+        ["git", "-C", str(_rp), "merge-base", "--is-ancestor", _branch, _base],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    if _anc.returncode != 0:
+        print(f"{iss.id} 拒绝关闭：{_branch} 的提交不在 {_base} 上——合并没成功（或被回退了）")
+        print(f"  先手动合并：git -C {_rp} merge --no-ff {_branch}")
+        print(f"  确认 git merge-base --is-ancestor {_branch} {_base} 返回 0 后，再执行 wfk finish {iss.id} --merged")
+        return 1
+    m["status"] = "merged"
+    m["merged_sha"] = short_sha(_rp)
+    iss.save(meta=m)
+    print(f"{iss.id} → merged")
+    if args.cleanup and m.get("worktree"):
+        rp = repo_path(root, cfg, m.get("repo", "main"))
+        wtp = Path(m["worktree"])
+        # 先卸 junctions：git 的递归删除啃不动目录联接，会报 Permission denied 并留下半空的树
+        for link in cfg.get("worktree", {}).get("links", []):
+            jp = wtp / Path(link).name
+            if jp.exists():
+                subprocess.run(["cmd", "/c", "rmdir", str(jp)],
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        # stdin=DEVNULL：目录删不掉时 git 会问 "Should I try again?"，不接管就会挂住
+        subprocess.run(
+            ["git", "-C", str(rp), "worktree", "remove", "--force", "--force", str(wtp)],
+            check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        )
+        subprocess.run(["git", "-C", str(rp), "worktree", "prune"], check=False, capture_output=True)
+        if wtp.exists():
+            print(f"[warn] worktree 已从 git 注销，但目录没删掉：{wtp}")
+            print("       常见原因：有进程的 CWD 在那棵树里（例如在 worktree 内跑 pytest）。")
+            print("       结束该进程后 rm -rf 即可；不要相信“已移除”这句话，要 ls 一眼。")
+        else:
+            print(f"worktree 已移除：{wtp}")
+    return 0
+
+
+# ────────────────────────── 入口 ──────────────────────────
+
+
+def cmd_stats(args, root, cfg):
+    """产品 / 尺子 / 流程分开数：这套流程值不值，只能靠这张表回答（只读，允许时钟）。
+
+    与 `scan --json` 的分工：scan 给 cron 做变化检测（clock-free），stats 给人读。
+    """
+    issues = load_issues(root, cfg)
+    since = (args.since or "").strip()
+    if since:
+        issues = [i for i in issues if (i.meta.get("created") or "") >= since]
+    total = len(issues)
+    kinds = {k: 0 for k in KINDS}
+    for i in issues:
+        k = i.meta.get("kind") or "unclassified"
+        kinds[k] = kinds.get(k, 0) + 1
+    merged = [i for i in issues if i.meta.get("status") == "merged"]
+    need = set(policy_list(cfg, "visual_required_for", ["engine"]))
+    merged_need = [i for i in merged if (i.meta.get("kind") or "unclassified") in need]
+    no_visual = [i.id for i in merged_need if not gate_evidence(i, tier="g2")]
+    merged_unclassified = [i.id for i in merged if (i.meta.get("kind") or "unclassified") == "unclassified"]
+    reworked = [i for i in issues if int(i.meta.get("rework") or 0) > 0]
+    walls = sorted(int(i.meta.get("cost_wall_min") or 0) for i in issues
+                   if int(i.meta.get("cost_wall_min") or 0) > 0)
+    median_wall = walls[len(walls) // 2] if walls else 0
+    tokens = sum(int(i.meta.get("cost_tokens") or 0) for i in issues)
+    reviewed = [i for i in issues if (i.meta.get("review") or "").strip()]
+
+    def pct(n, d):
+        return round(100.0 * n / d, 1) if d else 0.0
+
+    payload = {
+        "project": cfg["project"],
+        "since": since or "(all)",
+        "total": total,
+        "kinds": dict(sorted(kinds.items())),
+        "engine_share_pct": pct(kinds.get("engine", 0), total),
+        "measure_share_pct": pct(kinds.get("measure", 0), total),
+        "merged": len(merged),
+        "merged_need_visual": len(merged_need),
+        "merged_without_visual": no_visual,
+        "merged_unclassified": merged_unclassified,
+        "rework_count": len(reworked),
+        "rework_rate_pct": pct(len(reworked), total),
+        "median_wall_min": median_wall,
+        "cost_tokens": tokens,
+        "reviewed": len(reviewed),
+        "review_rate_pct": pct(len(reviewed), total),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"# 统计 {cfg['project']}（since={payload['since']}，共 {total} 条）")
+    print("分类      " + "  ".join(f"{k} {v}" for k, v in payload["kinds"].items()))
+    print(f"产品占比  engine {payload['engine_share_pct']}% / measure {payload['measure_share_pct']}%"
+          f"   （高价值信号：engine 占比越大，说明在往前推而不是在磨尺子）")
+    print(f"已合并    {len(merged)}   其中需视觉 {len(merged_need)}   缺视觉 {len(no_visual)}"
+          + (f"：{', '.join(no_visual[:12])}" if no_visual else ""))
+    if merged_unclassified:
+        print(f"未分类合并 {len(merged_unclassified)}（历史账本没有 kind，缺视觉统计对它们不适用——别把 0 当达标）")
+    wall_note = "" if walls else "（没有账本记录墙钟：先跑一次 gate）"
+    tok_note = "" if tokens else "（未采集：wfk 不知道 token 用量，只有 Leader 手填）"
+    print(f"回工      {len(reworked)}/{total} = {payload['rework_rate_pct']}%"
+          f"   中位墙钟 {median_wall}min{wall_note}")
+    print(f"成本      {tokens} tokens{tok_note}".rstrip())
+    print(f"盲评      {len(reviewed)}/{total} = {payload['review_rate_pct']}%"
+          + ("   （盲评会绑提交 @sha）" if reviewed else ""))
+    return 0
+
+
+def cmd_review(args, root, cfg):
+    """记录一次盲评结果（只改 review 字段，不翻状态、不影响门禁）。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    verdict = args.verdict.upper().strip()
+    if verdict not in ("PASS", "BLOCK"):
+        die("--verdict 只能是 PASS 或 BLOCK")
+    note = (args.note or "").strip().replace("\n", " ")
+    if verdict == "BLOCK" and len(note) < 10:
+        die("BLOCK 必须写明 >=10 字理由——盲评的价值在理由，不在结论")
+    by = (args.by or "unknown").strip()
+    m = iss.meta
+    # 盲评必须绑提交（2026-11-18）：否则"在 A 提交上评过"会被用到 B 提交上。
+    sha = (getattr(args, "sha", "") or "").strip()
+    if not sha:
+        try:
+            sha = branch_sha(repo_path(root, cfg, m.get("repo", "main")),
+                             m.get("branch") or f"feat/{iss.id}")
+        except SystemExit:
+            sha = "unknown"
+    entry = (f"blind@{by}:{verdict}({date.today().isoformat()}) @{sha}"
+             + (f" {note}" if note else ""))
+    hist = list(m.get("reviews") or [])
+    hist.append(entry)
+    m["reviews"] = hist
+    m["review"] = entry            # 兼容：stats / 旧账本仍读单值
+    iss.save(meta=m)
+    print(f"{iss.id} review = {entry}")
+    return 0
+
+
+def cmd_block(args, root, cfg):
+    """阻塞一条 issue（blocked_by 真正被读——以前只是备注字段）。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    ids = [x.strip() for x in (args.by or []) if x.strip()]
+    if not ids:
+        die("block 至少要给 --by <id>")
+    known = {i.id for i in load_issues(root, cfg)}
+    unknown = [x for x in ids if x not in known]
+    if unknown:
+        die("blocked_by 里有不存在的 issue：" + ", ".join(unknown))
+    cur = list(iss.meta.get("blocked_by") or [])
+    for x in ids:
+        if x not in cur:
+            cur.append(x)
+    iss.meta["blocked_by"] = cur
+    if iss.meta.get("status") not in ("merged", "dropped"):
+        iss.meta["status"] = "blocked"
+    if (args.reason or "").strip():
+        iss.meta["blocked_reason"] = args.reason.strip()
+    iss.save(meta=iss.meta)
+    print(f"{iss.id} → {iss.meta['status']}  blocked_by={cur}")
+    if (args.reason or "").strip():
+        print(f"  理由：{args.reason.strip()[:80]}")
+    return 0
+
+
+def cmd_unblock(args, root, cfg):
+    """解除阻塞：阻塞项必须已 merged/dropped，否则要 --force（并留痕）。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    ids = list(iss.meta.get("blocked_by") or [])
+    if not ids:
+        die(f"{iss.id} 没有 blocked_by，无需 unblock")
+    st = {i.id: i.meta.get("status") for i in load_issues(root, cfg)}
+    undone = [x for x in ids if st.get(x) not in ("merged", "dropped")]
+    if undone and not args.force:
+        die(f"{iss.id} 的阻塞项还没完成："
+            + ", ".join(f"{x}={st.get(x)}" for x in undone)
+            + "\n  确实要解开加 --force（会写进账本，交接时看得见）")
+    iss.meta["blocked_by"] = []
+    if iss.meta.get("status") == "blocked":
+        iss.meta["status"] = "approved"
+    if undone:
+        iss.meta["unblocked_forced"] = ", ".join(undone)
+    iss.save(meta=iss.meta)
+    print(f"{iss.id} → {iss.meta['status']}（阻塞已清）")
+    return 0
+
+
+def cmd_drop(args, root, cfg):
+    """丢弃一条 issue（必须写理由——丢弃也是决策）。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    if not (args.reason or "").strip():
+        die("drop 必须写 --reason（丢弃也要留为什么）")
+    iss.meta["status"] = "dropped"
+    iss.meta["dropped_reason"] = args.reason.strip()
+    iss.save(meta=iss.meta)
+    print(f"{iss.id} → dropped（{args.reason.strip()[:60]}）")
+    return 0
+
+
+def cmd_selftest(args, root=None, cfg=None) -> int:
+    """跑 kit 自带测试（不依赖任何项目配置）。"""
+    tdir = Path(__file__).resolve().parent / "tests"
+    if not tdir.is_dir():
+        die(f"找不到自测目录：{tdir}")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    r = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(tdir), "-p", "test_*.py", "-v"],
+        env=env, stdin=subprocess.DEVNULL,
+    )
+    return 0 if r.returncode == 0 else 1
+
+
+def die(msg: str):
+    print(f"wfk: {msg}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="wfk", description="issue 驱动工作流：账本 / worktree / 门禁")
+    ap.add_argument("--version", action="version", version=f"wfk {__version__}")
+    ap.add_argument("--root", help="项目根（默认从当前目录向上找 workflow.toml）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new", help="新建 issue（proposed）")
+    p.add_argument("title")
+    p.add_argument("--repo", default="main")
+    p.add_argument("--scope", action="append", help="写作用域，可多次")
+    p.add_argument("--blocked-by", action="append")
+    p.add_argument("--verify", action="append", help="验收断言，可多次（必须 A<n>: <命令> 或 MANUAL: by= how=）")
+    p.add_argument("--kind", choices=KINDS, help="engine=改产品 / measure=修尺子 / process=改流程 / hygiene=清理")
+    p.add_argument("--moves-metric", help="engine 类必填：这条改动想让哪个指标动")
+    p.add_argument("--budget", type=int, default=300000)
+    p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("list", help="列账本")
+    p.add_argument("--status", action="append", choices=STATUSES)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("scan", help="巡检：待决策/在跑/卡住/冲突/僵尸锁")
+    p.add_argument("--json", action="store_true", help="确定性输出，供 cron monitor 用")
+    p.set_defaults(fn=cmd_scan)
+
+    p = sub.add_parser("approve", help="批准 issue（proposed/blocked → approved）")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_approve)
+
+    p = sub.add_parser("start", help="建 worktree + 分支，状态转 in_progress")
+    p.add_argument("id")
+    p.add_argument("--owner", help="工人标识")
+    p.set_defaults(fn=cmd_start)
+
+    p = sub.add_parser("gate", help="跑门禁")
+    p.add_argument("id")
+    p.add_argument("tier", nargs="?",
+                   help="g0/g1/g1.5/g2/g3…（跑指定层）或 status（打印完成矩阵）；"
+                        "不给则按 required_tiers 跑必需层")
+    p.add_argument("--doc", help="G2 需要的文档路径（模板见 --template）")
+    p.add_argument("--template", help="G2 需要的模板路径；步骤里用 {template} 占位")
+    p.set_defaults(fn=cmd_gate)
+
+    p = sub.add_parser("verify", help="跑全局验证（语料 + 全量），不绑 issue")
+    p.add_argument("--only", help="只跑指定步骤（逗号分隔，如 corpus,full）")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("stats", help="产品/尺子/流程分开数 + 回工率 + 成本（只读）")
+    p.add_argument("--since", help="只看该日期（YYYY-MM-DD）之后创建的")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("review", help="记录一次盲评结果（不翻状态）")
+    p.add_argument("id")
+    p.add_argument("--verdict", required=True, help="PASS 或 BLOCK")
+    p.add_argument("--by", required=True, help="评审者标识（模型名或人名）")
+    p.add_argument("--note", help="理由（BLOCK 必填，>=10 字）")
+    p.add_argument("--sha", help="评的是哪个提交（留空取分支 HEAD）")
+    p.set_defaults(fn=cmd_review)
+
+    p = sub.add_parser("block", help="阻塞 issue（blocked_by 会被 unblock/start 检查）")
+    p.add_argument("id")
+    p.add_argument("--by", action="append", help="阻塞它的 issue id，可多次")
+    p.add_argument("--reason")
+    p.set_defaults(fn=cmd_block)
+
+    p = sub.add_parser("unblock", help="解除阻塞（阻塞项应已 merged/dropped）")
+    p.add_argument("id")
+    p.add_argument("--force", action="store_true", help="阻塞项未完成也强解（留痕）")
+    p.set_defaults(fn=cmd_unblock)
+
+    p = sub.add_parser("drop", help="丢弃 issue（必须写理由）")
+    p.add_argument("id")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(fn=cmd_drop)
+
+    p = sub.add_parser("selftest", help="跑 kit 自带测试（不依赖项目配置）")
+    p.set_defaults(fn=cmd_selftest)
+
+    p = sub.add_parser("merge", help="合并 issue 分支（自动解账本冲突）")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_merge)
+
+    p = sub.add_parser("finish", help="关闭前检查 / 置 merged")
+    p.add_argument("id")
+    p.add_argument("--merged", action="store_true", help="人已执行合并之后再加")
+    p.add_argument("--cleanup", action="store_true", help="移除 worktree")
+    p.set_defaults(fn=cmd_finish)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "selftest":          # 自测不需要项目配置
+        return cmd_selftest(args)
+    root = Path(args.root).resolve() if args.root else find_root(Path.cwd())
+    cfg = load_cfg(root)
+    recover_inflight_mutation(root)
+    return args.fn(args, root, cfg)
+
+
+def recover_inflight_mutation(root: Path) -> None:
+    """救回「摆回即红」被强杀后残留的变异态。
+
+    `scripts/revert_check.py` 在变异前写 `.wf/gate/revert-inflight.json`，正常结束会删。
+    进程被 kill -9 / 前台超时杀掉时 finally 跑不到，源码会**留在摆回态**——
+    工作区于是看起来"被改坏了"。这里在任何 wfk 子命令前兜底还原。
+
+    只还原 marker 里登记的那几个路径（`git checkout HEAD -- <path>`），不碰其它改动。
+    """
+    marker = root / ".wf" / "gate" / "revert-inflight.json"
+    if not marker.is_file():
+        return
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        paths = [p for p in (data.get("paths") or []) if isinstance(p, str)]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] {marker} 解析失败（{exc}），请手工检查工作区", file=sys.stderr)
+        return
+    if not paths:
+        marker.unlink(missing_ok=True)
+        return
+    print(f"[recover] 发现未完成的「摆回即红」变异（tag={data.get('tag')} pid={data.get('pid')}），"
+          f"先还原 {len(paths)} 个文件：")
+    for p in paths:
+        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                            "checkout", "HEAD", "--", p], capture_output=True, text=True)
+        print(f"  {'OK ' if r.returncode == 0 else 'FAIL'} {p}"
+              + ("" if r.returncode == 0 else f"  {r.stderr.strip()[:120]}"))
+    marker.unlink(missing_ok=True)
+    print("[recover] 已还原并清除标记；如果这不是你预期的状态，先 `git status` 确认。")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

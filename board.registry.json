@@ -1,0 +1,7 @@
+{
+  "_comment": "看板只读的项目注册表：只记路径，不记状态。状态永远来自各仓库 docs/issues/*.md",
+  "projects": [
+    { "name": "earlyz", "label": "EarlyZ", "root": "D:/Microsoft VS Code Projects/office/earlyz" },
+    { "name": "agent-display", "label": "agent-display", "root": "E:/openclaw-plugin-agent-display", "note": "观察中：尚未接入 workflow.toml" }
+  ]
+}
