@@ -1,8 +1,9 @@
 # workflow-kit — issue 驱动工作流的机械层
 
-> **wfk 0.4.0** — 本仓就是工作流工具本体（`git log` 即工具演进史）。
+> **wfk 0.6.0** — 本仓就是工作流工具本体（`git log` 即工具演进史）。
 > 版本语义：`0.x` 阶段。`0.4` = 可信度加固（证据 / 完成矩阵逐步骤 / 改动面审计 / 尺子体检 G3）；
-> `0.5` = 证据绑工具版本（`wfk=<ver>`，工具改过 → 旧证据自动失效）。
+> `0.5` = 证据绑工具版本（`wfk=<ver>`，工具改过 → 旧证据自动失效）；
+> `0.6` = 审计链耐久（日志 run-id + 轮转 / 盲评时效进合并闸 / merge 回执 / 原子锁 / `[metrics]` 白名单）。
 > 看板与情景室（`board/`、`situation-room/`）是独立项目，已被 `.gitignore` 排除。
 
 
@@ -21,8 +22,11 @@
 | `blocked_by` 依赖 | **enforced** | `start` 会拦；`unblock` 校验阻塞项状态 |
 | 证据五件套（commit/tree/clean/cfg/**wfk 版本**） | **enforced** | 老格式、旧尺子版本的证据都不再被认 |
 | 账本原子写入（tmp + fsync + replace + 重解析） | **enforced** | 写一半不会留下截断账本 |
-| 锁 | **approximate** | 检查-写入非原子（TOCTOU），单机单人够用，多进程高并发不保证 |
-| 端口 / 跨仓 / POSIX / 日志 run id | **未实现** | 只打印提示；不建议依赖 |
+| 日志 run-id + 轮转 | **enforced** | 重跑不覆盖旧日志（`log= 指针永远可回放`）；merge 校验指针真实存在；`[gate].log_keep` 控制保留份数 |
+| merge 回执 / 盲评时效 | **enforced** | `wfk merge` 写 `merge_receipt`；盲评只对绑定的提交有效，分支动了必须重评或用户豁免 |
+| `[metrics]` 指标白名单 | **enforced** | approve 校验 `moves_metric` 必须是声明过的指标（`"前缀.*"` 通配派生指标） |
+| 锁 | **enforced** | O_EXCL 独占创建 + token compare-and-delete；僵尸锁走墓碑 rename 原子回收 |
+| 端口 / 跨仓 / POSIX | **未实现** | 端口只打印提示；跨仓拆串行 issue；POSIX 无测试基质 |
 
 ## 版本管理
 
@@ -33,7 +37,7 @@
   这不是麻烦，是要的：尺子变了、结论不能还算数。
 - **发布 = 打 tag**：`git tag -a vX.Y.Z -m "..."`；`wfk --version` 可自证。
 - **不纳入仓**：`board/`、`situation-room/`（各 67M/119M，独立项目）、`__pycache__`、`*.bak-*`、`.wf/`。
-- 装在 `E:\Tools\workflow-kit`，PATH 上的 `wfk` 调用；改完跑 `python wfk.py selftest`（21 条）。
+- 装在 `E:\Tools\workflow-kit`，PATH 上的 `wfk` 调用；改完跑 `wfk selftest`（tests/ 随包，31 条；条数以运行输出为准）。
 
 ## 安装（一次性）
 
@@ -62,6 +66,7 @@ $p=[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvir
 | `wfk finish EZI-0007` | 关闭前检查（决策记录 / 验证证据 / 状态），不通过拒绝 |
 | `wfk verify [--only corpus,full]` | **全局体检**：按 `[[verify.steps]]` 顺序跑（如 语料/全量 pytest），日志落 `.wf/verify/`，最后打印**可直接粘进账本的摘要**。不绑 issue、不翻状态；`ok_exit` 可配置（如语料 exit 1 表示"有 FAIL 项"属预期） |
 | `wfk finish EZI-0007 --merged --cleanup` | 人工合并之后置 `merged` 并移除 worktree；**先验 `git merge-base --is-ancestor <branch> <base>`，代码没进默认分支就拒绝**（防止"账本说合并了、代码没进去"）；回填 `merged_sha` |
+| `wfk finish EZI-0007 --merged --manual-merge` | 人工 git merge 的收尾：**要求账本里有 `manual_merged_by` 用户签字**——没有 wfk 回执的合并不许洗白（合并闸重算矩阵的要求不因手工而豁免） |
 | `wfk stats [--since D] [--json]` | **产品/尺子/流程分开数**：kind 占比、缺视觉合并、回工率、中位墙钟、成本、盲评率。只读、允许时钟（`scan --json` 仍 clock-free） |
 | `wfk review EZI-0007 --verdict PASS\|BLOCK --by <谁> --note "<理由>"` | 记录一次盲评结论，写进账本 `review` 字段，不翻状态；BLOCK 必带 >=10 字理由 |
 | `wfk gate EZI-0007 status` | **完成矩阵**：每层证据（含 tree/clean）、缺失原因、`ready_for_merge`。不给 tier 则按必需层跑 |

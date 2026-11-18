@@ -11,6 +11,14 @@
     N-2 review 理由阈值文案      → test_review_note_threshold
     N-3 空列表关不掉视觉闸       → test_empty_list_disables_visual_gate
 
+0.6.0（审计链耐久）:
+    E-09 日志覆盖+指针404       → test_log_runid_not_overwritten / test_merge_requires_log_pointer
+    E-10g 盲评时效（消费侧）    → test_merge_review_timing
+    F-07 锁非原子/误删他人锁    → test_lock_atomic
+    F-12 手工 merge 洗白        → test_merge_receipt_blocks_laundered_merge / test_merge_receipt_from_wfk_merge
+    方案§A1 指标白名单          → test_metrics_whitelist
+    成本 0 假报                 → test_stats_hides_zero_cost
+
 每个用例在系统临时目录建一个真 git 仓库，用真 CLI 走完流程；不碰任何真实项目。
 """
 from __future__ import annotations
@@ -168,6 +176,20 @@ class Base(unittest.TestCase):
 
     def wt(self, iid: str) -> Path:
         return self.tmp / "wt" / f"main-{iid}"
+
+    def fill_branch_body(self, iid: str) -> None:
+        """把主仓账本正文补进 worktree 并提交（合并前的关闭检查读的是分支正文）。"""
+        wt = self.wt(iid)
+        src = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        (wt / "docs/issues").mkdir(parents=True, exist_ok=True)
+        dst = wt / "docs/issues" / src.name
+        body = src.read_text(encoding="utf-8")
+        body = body.replace("（开工时留空；关闭前必填。）",
+                            "在扉页首段插入 pageBreakBefore，让封面与扉页各占一页，不动节结构。")
+        body = body.replace("（关闭前必填。）",
+                            "prod-p2 从 9.9KB 空页变成 67KB；渲染前 3 页无空白页。")
+        dst.write_text(body, encoding="utf-8")
+        self.commit_all("补账本正文", cwd=wt)
 
     # ── 用例 ──
     def test_dirty_tree_blocks_gate(self):
@@ -489,6 +511,143 @@ class Base(unittest.TestCase):
         self.commit_all("补账本正文")
         code, out = self.wfk("gate", iid, "status", cwd=wt)
         self.assertEqual(code, 0, out)
+
+
+    # ── 0.6.0：审计链耐久 ──
+
+    def test_metrics_whitelist(self):
+        """moves_metric 必须是 [metrics] 声明过的指标（对不上账的指标名等于没写）。"""
+        self._write_cfg('\n[metrics]\nclean_pass = "清洗集"\n"corpus.fail_cluster.*" = "靶向立项"\n')
+        self.commit_all("声明指标")
+        iid = self.new_issue("指标白名单", kind="engine", scope="src/x.py")
+        self.patch_meta(iid, moves_metric='"not_a_metric"')
+        code, out = self.wfk("approve", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("[metrics]", out)
+        # 前缀通配：corpus.fail_cluster.<判定项> 被 "corpus.fail_cluster.*" 接受
+        self.patch_meta(iid, moves_metric='"corpus.fail_cluster.title_size"')
+        code, out = self.wfk("approve", iid)
+        self.assertEqual(code, 0, out)
+
+    def test_log_runid_not_overwritten(self):
+        """0.6.0：重跑不覆盖旧日志（run-id）；同层同提交重跑覆盖证据行，不堆重复。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.wfk("gate", iid, "g1", cwd=wt)      # 同一提交再跑一遍
+        logs = sorted((self.root / ".wf" / "gate").glob(f"{iid}-check-*.log"))
+        self.assertEqual(len(logs), 2, "两次运行应留下两份日志（旧的不再被覆盖）")
+        meta = self.issue_meta(iid)
+        evs = [e for e in meta.get("evidence") or [] if str(e).startswith("G:g1:check ")]
+        self.assertEqual(len(evs), 1, "同提交重跑应覆盖证据行，而不是追加重复行")
+
+    def test_merge_requires_log_pointer(self):
+        """0.6.0：PASS 证据指向的日志不存在（被清掉）→ 拒绝合并。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+        for p in (self.root / ".wf" / "gate").glob(f"{iid}-*.log"):
+            p.unlink()
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("不存在的日志", out)
+
+    def test_merge_review_timing(self):
+        """0.6.0：盲评绑在旧提交上不能跟着新提交合并；用户豁免（review_waived_by）才行。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.wfk("review", iid, "--verdict", "PASS", "--by", "blind-x",
+                 "--note", "证据支持断言")
+        self.fill_branch_body(iid)                       # 新提交 → 分支 HEAD 前移
+        self.wfk("gate", iid, "g1", cwd=wt)             # 证据刷新到新 HEAD
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("review_waived_by", out)
+        self.patch_meta(iid, review_waived_by='"用户本人"')
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+
+    def test_merge_receipt_from_wfk_merge(self):
+        """0.6.0：wfk merge 写回执（wfk@<合并提交>）；finish --merged 凭回执放行。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.fill_branch_body(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+        receipt = str(self.issue_meta(iid).get("merge_receipt") or "")
+        self.assertTrue(receipt.startswith("wfk@"), f"merge 没写回执：{receipt}")
+        code, out = self.wfk("finish", iid, "--merged")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "merged")
+
+    def test_merge_receipt_blocks_laundered_merge(self):
+        """0.6.0：手工 git merge 绕过合并闸后，finish --merged 拒绝洗白；
+        用户签字（manual_merged_by）+ --manual-merge 才能收尾。"""
+        iid = self.new_issue("手工合并", kind="hygiene", scope="src/x.py")
+        self.wfk("approve", iid)
+        self.commit_all("账本入账 base")     # 分叉点带上账本：手工 merge 才是内容级 3-way，不 ADD/ADD 冲突
+        self.wfk("start", iid, "--owner", "st")
+        wt = self.wt(iid)
+        src_wt = next((wt / "docs/issues").glob(f"{iid}-*.md"))   # worktree 里这份 == 分叉点版本
+        body = src_wt.read_text(encoding="utf-8")
+        body = body.replace("（开工时留空；关闭前必填。）",
+                            "在扉页首段插入 pageBreakBefore，让封面与扉页各占一页，不动节结构。")
+        body = body.replace("（关闭前必填。）",
+                            "prod-p2 从 9.9KB 空页变成 67KB；渲染前 3 页无空白页。")
+        src_wt.write_text(body, encoding="utf-8")                  # 分支只动正文，front-matter 不碰
+        self.commit_all("补账本正文", cwd=wt)
+        self.wfk("gate", iid, "g1", cwd=wt)                       # 证据写主仓账本
+        self.commit_all("账本入账")                                # 主仓：front-matter 变化（evidence/status）
+        self.git("merge", "--no-ff", f"feat/{iid}", "-m", "manual merge")
+        code, out = self.wfk("finish", iid, "--merged")
+        self.assertEqual(code, 1, out)
+        self.assertIn("merge_receipt", out)
+        self.patch_meta(iid, manual_merged_by='"用户本人"')
+        code, out = self.wfk("finish", iid, "--merged")   # 签了字但没带 --manual-merge
+        self.assertEqual(code, 1, out)
+        code, out = self.wfk("finish", iid, "--merged", "--manual-merge")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "merged")
+
+    def test_lock_atomic(self):
+        """0.6.0：锁独占创建；token 不匹配的释放不删别人的锁（F-07）；僵尸锁原子回收。"""
+        sys.path.insert(0, str(WFK.parent))
+        import time as _t
+        import wfk  # noqa: PLC0415
+
+        a = wfk.Lock(self.root, "res-x", "T-0001")
+        a.acquire()
+        self.assertTrue(a.path.exists())
+        b = wfk.Lock(self.root, "res-x", "T-0002")
+        with self.assertRaises(SystemExit):
+            b.acquire()                                  # 被 T-0001 持有 → die
+        # A 的锁被外部回收、B 重建（token 不同）→ A 的释放不得删 B 的锁
+        a.path.unlink()
+        b2 = wfk.Lock(self.root, "res-x", "T-0002")
+        b2.acquire()
+        a.release()
+        self.assertTrue(b2.path.exists(), "A 的释放把 B 的锁删了（F-07）")
+        b2.release()
+        self.assertFalse(b2.path.exists())
+        # 僵尸锁：心跳过期 → 新获取原子回收成功
+        b2.path.write_text(json.dumps({"resource": "res-x", "issue": "T-0009",
+                                       "pid": 1, "heartbeat_at": _t.time() - 9999,
+                                       "token": "old"}), encoding="utf-8")
+        c = wfk.Lock(self.root, "res-x", "T-0004")
+        c.acquire()
+        self.assertTrue(c.path.exists())
+        c.release()
+
+    def test_stats_hides_zero_cost(self):
+        """0.6.0：cost_tokens 无写入方时显示"未记录"，不假报 0。"""
+        code, out = self.wfk("stats")
+        self.assertEqual(code, 0, out)
+        self.assertIn("未记录", out)
+        self.assertNotIn("0 tokens", out)
 
 
 if __name__ == "__main__":

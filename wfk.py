@@ -25,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.5.2"   # 0.5.2 = 源码树指纹排除账本（写账本不再让证据过期）
+__version__ = "0.6.0"   # 0.6.0 = 审计链耐久：日志run-id+轮转 / metrics白名单 / 盲评时效 / merge回执 / 原子锁 / 成本不假报
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -396,11 +396,21 @@ def lock_dir(root: Path) -> Path:
 
 
 class Lock:
+    """串行资源锁。
+
+    0.6.0 原子化：获取走 O_CREAT|O_EXCL（独占创建，两个进程同时抢只有一个成功）；
+    回收/释放前先验 token（compare-and-delete）。旧实现「检查→直接写文件」有 TOCTOU，
+    释放也不看锁还是不是自己的——A 的僵尸锁被 B 回收后，A 结束时会把 B 的锁删掉
+    （外部评审 F-07 指出，单机单人下低频但真实）。
+    """
+
     def __init__(self, root: Path, resource: str, issue: str):
         self.path = lock_dir(root) / f"{resource}.lock"
         self.resource, self.issue = resource, issue
         self._stop = threading.Event()
         self.held = False
+        self._acquired = 0.0
+        self.token = f"{os.getpid():x}{os.urandom(4).hex()}"
 
     def _payload(self) -> dict:
         return {
@@ -408,43 +418,76 @@ class Lock:
             "issue": self.issue,
             "pid": os.getpid(),
             "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "local",
+            "token": self.token,
             "acquired_at": self._acquired,
             "heartbeat_at": time.time(),
         }
 
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _reclaim(self, why: str) -> None:
+        """原子回收：先 rename 进唯一墓碑名（抢到 rename 即独占删除权），再删墓碑。
+
+        直接 unlink 有 TOCTOU：两个人同时判「僵尸」，一个先建了新锁，
+        另一个把新锁删了。rename 抢不到就说明被并发者处理过，重试 O_EXCL 即可。
+        """
+        print(f"[warn] 回收僵尸锁 {self.resource}（{why}）", file=sys.stderr)
+        tomb = self.path.with_name(self.path.name + f".dead-{os.urandom(4).hex()}")
+        try:
+            os.rename(self.path, tomb)
+        except OSError:
+            return            # 被并发者抢先处理，回主循环重试 O_EXCL
+        try:
+            tomb.unlink()
+        except OSError:
+            pass
+
     def acquire(self) -> None:
-        if self.path.exists():
+        for _ in range(3):
             try:
-                cur = json.loads(self.path.read_text(encoding="utf-8"))
-            except Exception:
-                cur = {}
-            age = time.time() - float(cur.get("heartbeat_at") or 0)
-            if age < LOCK_TTL and cur.get("issue") != self.issue:
-                die(
-                    f"资源 '{self.resource}' 被 {cur.get('issue', '?')} 持有 "
-                    f"（心跳 {int(age)}s 前，pid {cur.get('pid')}）。不要等，记 blocked。"
-                )
-            if age >= LOCK_TTL:
-                print(f"[warn] 回收僵尸锁 {self.resource}（心跳 {int(age)}s 未更新）", file=sys.stderr)
-        self._acquired = time.time()
-        self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
-        self.held = True
-        threading.Thread(target=self._beat, daemon=True).start()
+                self._acquired = time.time()
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as f:
+                    json.dump(self._payload(), f, ensure_ascii=False)
+                self.held = True
+                threading.Thread(target=self._beat, daemon=True).start()
+                return
+            except FileExistsError:
+                cur = self._read()
+                age = time.time() - float(cur.get("heartbeat_at") or 0)
+                if age < LOCK_TTL and cur.get("issue") != self.issue:
+                    die(
+                        f"资源 '{self.resource}' 被 {cur.get('issue', '?')} 持有 "
+                        f"（心跳 {int(age)}s 前，pid {cur.get('pid')}）。不要等，记 blocked。"
+                    )
+                # 僵尸锁（心跳超时）或同 issue 残留：原子回收后重试
+                if age >= LOCK_TTL or cur.get("issue") == self.issue:
+                    self._reclaim(f"心跳 {int(age)}s 未更新" if age >= LOCK_TTL else "同 issue 残留")
+                time.sleep(0.05)
+        die(f"锁 {self.resource} 竞争失败（重试 3 次）——不要等，记 blocked。")
 
     def _beat(self) -> None:
         while not self._stop.wait(30):
             try:
+                if self._read().get("token") != self.token:
+                    return    # 锁已被回收/易主，别把心跳写回别人的锁上
                 self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
             except Exception:
                 return
 
     def release(self) -> None:
         self._stop.set()
-        if self.held and self.path.exists():
-            try:
-                self.path.unlink()
-            except Exception:
-                pass
+        if self.held:
+            if self._read().get("token") == self.token:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+            # token 不匹配 = 锁已被别人回收重建；删掉会误伤新持有者（F-07 场景），不删
         self.held = False
 
 
@@ -822,6 +865,19 @@ def cmd_approve(args, root, cfg):
     if kind == "engine" and pol.get("require_metric_for_engine", True) and not (m.get("moves_metric") or "").strip():
         die(f"{iss.id} 是 engine 类却没有 moves_metric —— 这条改动想让哪个指标动？"
             f"补 `moves_metric = \"<指标名>\"`（真的不动就写 kind=\"hygiene\"）")
+    # 北星指标白名单（0.6.0）：moves_metric 必须是 [metrics] 声明过的真实指标。
+    # 自由文本的后果：每条 issue 各造一个指标名，月度归因表对不上账（方案 §A1）。
+    # 声明 `"xxx.*" = "…"` 表示接受该前缀（corpus.fail_cluster.<判定项> 这类派生指标）。
+    metrics = [str(k) for k in (cfg.get("metrics") or {}).keys()]
+    mm = (m.get("moves_metric") or "").strip()
+    if mm and metrics:
+        ok_metric = mm in metrics or any(
+            k.endswith(".*") and mm.startswith(k[:-1]) for k in metrics)
+        if not ok_metric:
+            die(f"{iss.id} 的 moves_metric='{mm}' 不在 [metrics] 白名单里：\n"
+                f"  已声明：{', '.join(metrics)}\n"
+                f"  改用已声明指标，或先在 workflow.toml [metrics] 里声明它——"
+                f"对不上账的指标名等于没写。")
     # 批准 = 第二个 issue 真正进入并行的时刻，这里必须硬拦写作用域重叠。
     # 但**显式声明了串行的**（任一方 blocked_by 另一方）必须放行——否则协议里
     # "加 blocked_by 串行"这句话根本执行不了（2026-11-18 实测：三条同改 new_actions.py
@@ -916,7 +972,7 @@ def cmd_start(args, root, cfg):
             m["blocked_reason"] = f"bootstrap 失败：{step['name']}"
             iss.save(meta=m)
             die(f"bootstrap 步骤 {step['name']} 失败，worktree 已建但不可用：{wt}\n"
-                f"  日志：.wf/gate/{iss.id}-{step['name']}.log\n"
+                f"  日志：.wf/gate/ 下最新一份 {iss.id}-{step['name']}-<时间戳>.log\n"
                 f"  修好后重跑：wfk start {iss.id} --owner <你>（会原地重试 bootstrap）")
     ports = cfg.get("runtime", {}).get("ports", [])
     if ports:
@@ -1032,10 +1088,28 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     iss.meta["cost_wall_min"] = int(iss.meta.get("cost_wall_min") or 0) + max(1, round(dur / 60))
     logdir = root / ".wf" / "gate"
     logdir.mkdir(parents=True, exist_ok=True)
-    log = logdir / f"{iss.id}-{step['name']}.log"
+    # run-id 日志（0.6.0）：固定名会被重跑覆盖，账本里的 log= 指针指向的可能是
+    # 另一次运行的内容——审计链在时间维度断裂（外部评审 E-09 残留）。
+    # 文件名按时间戳排序即按新旧排序，旧证据永远指向旧文件，不被覆盖。
+    # pid 后缀防同秒碰撞（脚本化重跑）。
+    runid = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    log = logdir / f"{iss.id}-{step['name']}-{runid}.log"
     header = (f"# tier={tier or '-'} step={step['name']} commit={sha} tree={tree} "
               f"cfg={cfgid} exit={0 if ok else 1} dur={dur}s\n")
     log.write_text(header + f"$ {cmd}\n\n{out}", encoding="utf-8")
+    # 轮转：只清同一步骤的旧日志，保最近 N 份（[gate].log_keep，默认 20）；
+    # 刚写的这份永远在保留名单里。keep=0 = 不留历史。
+    try:
+        keep = int((cfg.get("gate") or {}).get("log_keep") or 20)
+    except (TypeError, ValueError):
+        keep = 20
+    if keep >= 0:
+        olds = sorted(p for p in logdir.glob(f"{iss.id}-{step['name']}-*.log") if p != log)
+        for p in (olds if keep == 0 else olds[:-keep]):
+            try:
+                p.unlink()
+            except OSError:
+                pass
     tail = "\n".join(out.strip().splitlines()[-12:])
     print(f"  {'PASS' if ok else 'FAIL'} ({dur}s) → {log.relative_to(root)}")
     if tail:
@@ -1049,9 +1123,13 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         line = f"G:{tier or 'gate'}:{step['name']} PASS {dur}s clean=yes {common}"
     else:
         line = f"G:{tier or 'gate'}:{step['name']} FAIL {dur}s {common}"
-    if line not in ev:
-        ev.append(line)
-        iss.save(meta=iss.meta)
+    # 同层同步骤同提交重跑 = 覆盖旧行，不是追加（0.6.0：日志带 run-id 后整行必然
+    # 不同，靠「整行相等」去重失效，会堆出一串只有 log= 不同的重复证据）。
+    # 顺带清掉该步的 SKIP 行：真跑过就取代「缺 --doc 跳过」的占位。
+    prefix = f"G:{tier or 'gate'}:{step['name']} "
+    ev[:] = [e for e in ev if not (str(e).startswith(prefix) and f"@{sha}" in str(e))]
+    ev.append(line)
+    iss.save(meta=iss.meta)
     return "pass" if ok else "fail"
 
 
@@ -1373,6 +1451,25 @@ def cmd_merge(args, root, cfg):
     for w in waived:
         print(f"[warn] {w}")
 
+    # 证据指针可落地（0.6.0）：PASS 证据指向的日志必须真实存在，否则"可复核"是空话。
+    for line in gate_evidence(iss, tier="", sha=head):
+        if " PASS " not in line:
+            continue
+        mlog = re.search(r"log=(\S+)", line)
+        if mlog and not (root / mlog.group(1)).is_file():
+            die(f"{iss.id} 的 PASS 证据指向不存在的日志：{mlog.group(1)}\n"
+                f"  日志被清理或未入盘——重跑该层拿回可复核证据：wfk gate {iss.id} <层>\n"
+                f"  {line[:120]}")
+
+    # 盲评时效（0.6.0）：评的是哪个提交，就只对那个提交有效。旧实现只存不校验：
+    # A 提交上 PASS、分支推进到 B，也能带着旧结论合并（评审 E-10g 后半）。
+    reviews = list(m.get("reviews") or [])
+    if reviews and not (m.get("review_waived_by") or "").strip():
+        if not any(":PASS" in str(e) and f"@{head}" in str(e) for e in reviews):
+            die(f"{iss.id} 有盲评记录，但没有绑定当前提交 @{head} 的 PASS ——\n"
+                f"  重评：wfk review {iss.id} --verdict PASS --by <谁> --note \"<理由>\"\n"
+                f"  或由用户在 front-matter 写 review_waived_by = \"<名字>\" 显式豁免（合并汇报里写明）。")
+
     # 配置漂移：改了尺子就必须有人签字（工人不能自审）
     wt = Path(m.get("worktree") or root)
     if config_drift(wt, base):
@@ -1461,6 +1558,13 @@ def cmd_merge(args, root, cfg):
     res = _git(rp, "merge", "--no-ff", branch, "-m", f"merge: {iss.id} {m.get('title', '')}".strip())
     if res.returncode == 0:
         print(f"{iss.id} 已合并（{branch} → {base}）")
+        # merge 回执（0.6.0）：finish 只认 wfk 留下的回执或人工合并签字，
+        # 否则"手工 git merge + finish --merged"能把绕过合并闸的合并洗白（F-12 残留）。
+        # 重读账本再写：合并刚把分支正文带进主仓，拿旧的 iss.body 存档会把工人正文打回占位符。
+        fresh = Issue(iss.path)
+        fresh.meta["merged_by"] = "wfk-merge"
+        fresh.meta["merge_receipt"] = f"wfk@{short_sha(rp)}"
+        fresh.save()
         print(f"下一步：wfk finish {iss.id} --merged --cleanup")
         return 0
 
@@ -1503,6 +1607,11 @@ def cmd_merge(args, root, cfg):
     if r.returncode != 0:
         die("提交合并失败：" + (r.stderr or r.stdout))
     print(f"{iss.id} 已合并；账本冲突已按「front-matter 取主仓 / 正文取分支」解决")
+    # merge 回执（同干净路径）：重读账本，别拿旧正文覆盖刚解完冲突的合并结果
+    fresh = Issue(iss.path)
+    fresh.meta["merged_by"] = "wfk-merge"
+    fresh.meta["merge_receipt"] = f"wfk@{short_sha(rp)}"
+    fresh.save()
     print(f"下一步：wfk finish {iss.id} --merged --cleanup")
     return 0
 
@@ -1519,8 +1628,7 @@ def cmd_finish(args, root, cfg):
             print(f"  - {p}")
         return 1
     if not args.merged:
-        print(f"{iss.id} 检查通过。合并后执行：wfk finish {iss.id} --merged")
-        print(f"  合并方式：git -C {repo_path(root, cfg, m.get('repo', 'main'))} merge --no-ff {m.get('branch')}")
+        print(f"{iss.id} 检查通过。合并走：wfk merge {iss.id}（合并闸会重算矩阵），然后 wfk finish {iss.id} --merged")
         return 0
     # 关门之前必须确认代码真的在默认分支上：曾经出现过 `merge` 因主仓脏而失败、
     # 紧接着 `finish --merged` 照样把状态改成 merged 并删掉 worktree 的事故——
@@ -1540,6 +1648,18 @@ def cmd_finish(args, root, cfg):
         print(f"  先手动合并：git -C {_rp} merge --no-ff {_branch}")
         print(f"  确认 git merge-base --is-ancestor {_branch} {_base} 返回 0 后，再执行 wfk finish {iss.id} --merged")
         return 1
+    # merge 回执（0.6.0）：finish 只认两种合法合并——wfk merge 的回执，
+    # 或人工合并 + 用户签字（manual_merged_by）。没有回执的 finish --merged
+    # 会给绕过合并闸的手工 git merge 盖章（F-12）。
+    receipt = str(m.get("merge_receipt") or "")
+    if not receipt.startswith("wfk@"):
+        manual_by = str(m.get("manual_merged_by") or "").strip()
+        if not (getattr(args, "manual_merge", False) and manual_by):
+            print(f"{iss.id} 拒绝关闭：没有 wfk merge 的回执（merge_receipt）。")
+            print(f"  正路：wfk merge {iss.id}（合并闸重算矩阵 + 写回执），再 finish --merged")
+            print(f"  确是人工合并：先在 front-matter 写 manual_merged_by = \"<用户名>\"，"
+                  f"再 wfk finish {iss.id} --merged --manual-merge（合并汇报里必须写明）")
+            return 1
     m["status"] = "merged"
     m["merged_sha"] = short_sha(_rp)
     iss.save(meta=m)
@@ -1630,10 +1750,14 @@ def cmd_stats(args, root, cfg):
     if merged_unclassified:
         print(f"未分类合并 {len(merged_unclassified)}（历史账本没有 kind，缺视觉统计对它们不适用——别把 0 当达标）")
     wall_note = "" if walls else "（没有账本记录墙钟：先跑一次 gate）"
-    tok_note = "" if tokens else "（未采集：wfk 不知道 token 用量，只有 Leader 手填）"
     print(f"回工      {len(reworked)}/{total} = {payload['rework_rate_pct']}%"
           f"   中位墙钟 {median_wall}min{wall_note}")
-    print(f"成本      {tokens} tokens{tok_note}".rstrip())
+    # 成本不假报（0.6.0）：cost_tokens 靠人回填，没人填时显示"未记录"。
+    # 报 0 会被当成"零成本"——0 比没有更危险。
+    if tokens:
+        print(f"成本      {tokens} tokens")
+    else:
+        print("成本      未记录（cost_tokens 无写入方——0 不是零成本，不假报）")
     print(f"盲评      {len(reviewed)}/{total} = {payload['review_rate_pct']}%"
           + ("   （盲评会绑提交 @sha）" if reviewed else ""))
     return 0
@@ -1834,6 +1958,8 @@ def main(argv=None):
     p = sub.add_parser("finish", help="关闭前检查 / 置 merged")
     p.add_argument("id")
     p.add_argument("--merged", action="store_true", help="人已执行合并之后再加")
+    p.add_argument("--manual-merge", action="store_true",
+                   help="人工 git merge 的收尾：要求账本里有 manual_merged_by 用户签字")
     p.add_argument("--cleanup", action="store_true", help="移除 worktree")
     p.set_defaults(fn=cmd_finish)
 
