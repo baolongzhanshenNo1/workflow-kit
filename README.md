@@ -26,7 +26,8 @@
 
 ## 版本管理
 
-本目录就是工具的 git 仓（`main` 分支，tag 形如 `v0.5.0`）。
+远端仓：**https://github.com/baolongzhanshenNo1/EarlyZ-workflow-kit**（PRIVATE，`main` 分支，tag 形如 `v0.5.0`）。
+本目录（`E:\Tools\workflow-kit`）就是真相仓的 working copy。
 
 - **改行为就要升版本**：`wfk.py` 顶部 `__version__` 一改，历史证据立刻失效，所有在跑 issue 必须重跑对应层。
   这不是麻烦，是要的：尺子变了、结论不能还算数。
