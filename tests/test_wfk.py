@@ -487,6 +487,56 @@ class Base(unittest.TestCase):
         self.assertIn("wfk", out.lower())
 
 
+    def test_dotted_tier_evidence_normalized(self):
+        """CLI 层名 g2.5（点号）→ 证据与矩阵一律按 TOML 键形 g2_5（0.6.1）。
+
+        0.6.0 实撞（EZI-0053 首飞 g2.5）：tier_steps 查表归一化了（g2.5→g2_5），
+        证据写入却用原始串 → 证据行是 G:g2.5:…，compute_readiness 找 G:g2_5:…
+        → 步骤真跑过、矩阵永远认不到、issue 永远不 ready。
+        """
+        cfg_path = self.root / "workflow.toml"
+        cfg_path.write_text(
+            cfg_path.read_text(encoding="utf-8").replace(
+                'engine = ["g1", "g2"]', 'engine = ["g2_5"]')
+            + '\n[[gate.g2_5.steps]]\nname = "noop"\ncmd = "{py} -c pass"\n',
+            encoding="utf-8")
+        self.commit_all("engine 层改 g2_5 + noop 步骤")
+        iid = self.new_started(kind="engine", scope="src/x.py")
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g2.5", cwd=wt)   # 点号 CLI
+        self.assertEqual(code, 0, out)
+        ledger = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        text = ledger.read_text(encoding="utf-8")
+        self.assertIn("G:g2_5:noop PASS", text)             # 证据按 TOML 键形
+        self.assertNotIn("G:g2.5:noop", text)
+        code, out = self.wfk("gate", iid, "status", cwd=wt)  # 矩阵必须认到这层
+        self.assertEqual(code, 2, out)                       # g1 仍未跑 → 未 ready（正确）
+        self.assertIn("OK  g2_5", out)                      # g2_5 被认到（0.6.0 永远缺）
+
+    def test_dotted_required_tier_reads_normalized_evidence(self):
+        """required_tiers 的 g1.5（点号）必须认到下划线证据（0.6.1 读侧归一）。
+
+        首飞反例：只归一写入不归一读取 → g2_5 修好了、g1.5 反而认不到新证据
+        （required_tiers 用点号、证据按下划线写）——两种记法并存于同一配置，
+        读写必须同归一到 TOML 键形。
+        """
+        cfg_path = self.root / "workflow.toml"
+        cfg_path.write_text(
+            cfg_path.read_text(encoding="utf-8").replace(
+                'default = ["g1"]', 'default = ["g1.5"]')
+            + '\n[[gate.g1_5.steps]]\nname = "noop15"\ncmd = "{py} -c pass"\n',
+            encoding="utf-8")
+        self.commit_all("default 层改 g1.5 + noop 步骤")
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1.5", cwd=wt)
+        self.assertEqual(code, 0, out)
+        ledger = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        text = ledger.read_text(encoding="utf-8")
+        self.assertIn("G:g1_5:noop15 PASS", text)
+        # 完成矩阵按 required_tiers 的 g1.5 判 → 认到下划线证据 → ready
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+
     def test_blocked_by_excuses_scope_overlap(self):
         """显式串行（blocked_by）必须能通过批准，否则"加 blocked_by"这句协议是空话。"""
         a = self.new_started(kind="hygiene", scope="src/**")

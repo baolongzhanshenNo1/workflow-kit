@@ -25,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.6.0"   # 0.6.0 = 审计链耐久：日志run-id+轮转 / metrics白名单 / 盲评时效 / merge回执 / 原子锁 / 成本不假报
+__version__ = "0.6.1"   # 0.6.1 = 证据层名归一（点号 CLI→TOML 键形，g2.5 首飞实撞）；0.6.0 = 审计链耐久：日志run-id+轮转 / metrics白名单 / 盲评时效 / merge回执 / 原子锁 / 成本不假报
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -1002,6 +1002,10 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     等于"没验也算过"（E-04 的一条）。现在跳过会写一条 SKIP 证据，且不计入完成矩阵。
     """
     sha = short_sha(wt)
+    # 证据层名一律用 TOML 键形（下划线）：CLI 收 g2.5（TIER_RE 只认点号），但
+    # tier_steps 查表按 g2_5、compute_readiness 的 required_tiers 也是 g2_5——
+    # 写证据不归一就会「步骤真跑过、矩阵认不到」（0.6.1：EZI-0053 首飞 g2.5 实撞）。
+    tier = (tier or "gate").replace(".", "_")
     tree = tree_of(cfg, wt)
     cfgid = cfg_blob(wt)
 
@@ -1157,9 +1161,11 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
     steps = tier_steps(cfg, tier)
     if not steps:
         return "incomplete", [f"{tier}：配置里没有步骤（空层不能当绿灯）"]
+    # 读侧同归一（0.6.1）：required_tiers 里 g1.5（点号）与 g2_5（下划线）两种记法
+    # 并存，证据一律按 TOML 键形（下划线）写——读必须同形，否则点号层认不到新证据。
     recs: dict[str, list[tuple[str, str]]] = {}
     raw: dict[str, list[str]] = {}
-    for line in gate_evidence(iss, tier=tier, sha=head):
+    for line in gate_evidence(iss, tier=tier.replace(".", "_"), sha=head):
         m = EVIDENCE_RE.match(line)
         if not m:
             continue
