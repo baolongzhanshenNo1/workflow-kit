@@ -25,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.6.1"   # 0.6.1 = 证据层名归一（点号 CLI→TOML 键形，g2.5 首飞实撞）；0.6.0 = 审计链耐久：日志run-id+轮转 / metrics白名单 / 盲评时效 / merge回执 / 原子锁 / 成本不假报
+__version__ = "0.6.2"   # 0.6.2 = 正确性修复（外部评审 19 反例）：查询只读化+恢复PID/哈希安全闸 / gate执行前后树指纹 / 候选合并树验证 / BLOCK翻案 / 账本先校验后替换+乐观并发 / 步骤env接线 / 证据tree绑定（纯账本提交不再烧证据）/ 默认engine矩阵补g2；0.6.1 = 证据层名归一；0.6.0 = 审计链耐久
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -80,6 +80,13 @@ def required_tiers(cfg: dict, kind: str) -> list[str]:
     for t in (rt.get(kind or "unclassified") or []):
         if str(t) not in out:
             out.append(str(t))
+    # 0.6.2（外部评审 R01/F07）：默认档兑现 docstring 承诺——engine 未显式配置时补
+    # g2（visual_required_for 默认含 engine，却从不把 g2 加进矩阵，承诺落空）。
+    # 显式写了 required_tiers 的项目不受影响。
+    if kind == "engine" and not (rt.get("engine") or []):
+        for t in ("g2",):
+            if t not in out:
+                out.append(t)
     return out
 
 
@@ -249,7 +256,12 @@ def venv_python(root: Path) -> str:
 
 
 def toml_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    # 0.6.2（外部评审 R06）：换行/回车/制表符必须转义——旧实现只处理反斜杀与引号，
+    # 标题带换行会生成非法 TOML，而且旧流程是「先替换再解析」，账本直接被写坏。
+    out = (s.replace("\\", "\\\\").replace('"', '\\"')
+           .replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+           .replace("\t", "\\t"))
+    return "".join(ch if ch >= " " else f"\\u{ord(ch):04x}" for ch in out)
 
 
 def toml_value(v) -> str:
@@ -280,10 +292,11 @@ def parse_issue(path: Path) -> tuple[dict, str]:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """原子落盘 + 重解析自检。
+    """原子落盘 + **写前**解析自检（0.6.2）。
 
     `Issue.save` 原来直接 write_text：进程在中途被杀会留下截断账本，
-    而账本是唯一真相。现在写临时文件 → fsync → os.replace，写完再解析一遍。
+    而账本是唯一真相。写临时文件 → fsync → os.replace；**解析在替换之前**——
+    0.6.2 前是先替换再解析（外部评审 R06），非法序列化会把合法账本覆盖成废文件。
     保留原文件的换行风格（账本有的是 CRLF），避免每次保存都整个文件翻掉。
     """
     old = path.read_text(encoding="utf-8") if path.is_file() else ""
@@ -291,6 +304,13 @@ def _atomic_write(path: Path, text: str) -> None:
     data = text.replace("\r\n", "\n")
     if nl != "\n":
         data = data.replace("\n", nl)
+    # 写前自检（0.6.2/R06）：新内容自己必须能解析，否则原文件一字节不动。
+    if data.startswith(FM):
+        try:
+            _head, _fm, _rest = data.split(FM, 2)
+            tomllib.loads(_fm)
+        except Exception as exc:  # noqa: BLE001
+            die(f"账本新内容解析失败（{path.name}），原文件未改动：{exc}")
     tmp = path.with_name(path.name + f".tmp{os.getpid()}")
     with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(data)
@@ -307,6 +327,9 @@ class Issue:
     def __init__(self, path: Path):
         self.path = path
         self.meta, self.body = parse_issue(path)
+        # 0.6.2（外部评审 R07）：读时记磁盘指纹。save 时磁盘若已被其他会话改过，
+        # 拒绝覆盖并要求重读——两个旧快照互相保存 = 静默吞掉对方证据的日子到头了。
+        self._disk = _file_sha256(path) or ""
 
     @property
     def id(self) -> str:
@@ -317,8 +340,15 @@ class Issue:
             self.meta = meta
         if body is not None:
             self.body = body
+        # 乐观并发（0.6.2/R07）：本对象加载之后磁盘变了（另一会话保存过）→ 拒绝覆盖。
+        cur = _file_sha256(self.path) or ""
+        if cur != self._disk:
+            die(f"{self.path.name} 在本次读取后被其他会话/进程修改过（磁盘指纹不一致)。"
+                f"本次改动未写入——请重新加载账本（重跑当前命令）后再保存，"
+                f"否则会静默吞掉对方写入（外部评审 R07）。")
         self.meta["updated"] = date.today().isoformat()
         _atomic_write(self.path, dump_front_matter(self.meta) + "\n" + self.body.lstrip("\n"))
+        self._disk = _file_sha256(self.path) or ""
 
     def section(self, title: str) -> str:
         """取正文中 '## <title>' 到下一个 '## ' 之间的内容。"""
@@ -1065,7 +1095,25 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         lock.acquire()
     started = time.time()
     print(f"  run  {step['name']}: {cmd}")
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # 0.6.2（外部评审 R14）：步骤 env 与 verify 同一构造——空值=从环境里删除该变量
+    # （PYTHONPATH="" 等文档写法从此在 gate 真正生效），非空=覆盖。
+    env = dict(os.environ)
+    for k, v in (step.get("env") or {}).items():
+        if v == "":
+            env.pop(k, None)
+        else:
+            env[k] = str(v)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 0.6.2（外部评审 R09/F02）：受测输入的指纹在执行前后必须一致——命令退出 0
+    # 但中途改了工作区 = 这次运行**无效**（证据不写 clean=yes），合并闸按 FAIL 对待。
+    # 修测试的「修复器」、代码生成器、另一会话误写，都属于这一类。
+    # 指纹排除账本目录与 .wf（与门禁前置同口径）：并行会话写账本/日志不算动受测输入。
+    _fp_ignore = (str(cfg.get("issue_dir", "docs/issues")).rstrip("/") + "/", ".wf/")
+    def _wt_fingerprint(bd: Path) -> tuple[str, str]:
+        head_fp = _git(bd, "rev-parse", "HEAD").stdout.strip()
+        st_fp = "|".join(worktree_dirty(bd, _fp_ignore))
+        return head_fp, st_fp
+    pre_head, pre_status = _wt_fingerprint(base_dir)
     try:
         r = subprocess.run(
             cmd,
@@ -1086,6 +1134,13 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     finally:
         if lock:
             lock.release()
+    post_head, post_status = _wt_fingerprint(base_dir)
+    tree_moved = (post_head, post_status) != (pre_head, pre_status)
+    if tree_moved:
+        ok = False
+        out += ("\n[wfk] 执行前后工作区指纹不一致"
+                f"（HEAD {pre_head[:8]}→{post_head[:8]}，status {pre_status}→{post_status}）："
+                "受测输入被本步骤或并行会话改动，本次运行无效（外部评审 F02）。\n")
     dur = int(time.time() - started)
     # 成本自记账（2026-11-18）：以前 cost_wall_min 永远 0，stats 的中位墙钟是摆设。
     # 门禁本来就测得到每步耗时，这里按秒累加、展示按分钟取整。
@@ -1165,7 +1220,12 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
     # 并存，证据一律按 TOML 键形（下划线）写——读必须同形，否则点号层认不到新证据。
     recs: dict[str, list[tuple[str, str]]] = {}
     raw: dict[str, list[str]] = {}
-    for line in gate_evidence(iss, tier=tier.replace(".", "_"), sha=head):
+    # 0.6.2（外部评审 R15/F15）：证据有效性核心改 **tree 绑定**——同一源码树上的
+    # PASS 永远有效，sha 只做溯源。旧实现按分支 HEAD sha 硬过滤：工人补一条纯账本
+    # 提交（源码树一字未动）就把整套有效证据烧成过期，被迫整梯次重跑（EZI-0053
+    # 三轮重跑的痛）。账本目录本就排除在 tree 指纹外，账本提交不再烧证据；
+    # 改源码 → tree 变 → 证据照旧失效。
+    for line in gate_evidence(iss, tier=tier.replace(".", "_"), sha=""):
         m = EVIDENCE_RE.match(line)
         if not m:
             continue
@@ -1419,6 +1479,50 @@ def _git(rp: Path, *args: str):
     )
 
 
+def cmd_recover(args, root, cfg):
+    """显式处置摆回即红残留标记：默认=安全尝试（v2 哈希预检自动还原），--force=强制。"""
+    if args.force:
+        recover_inflight_force(root)
+        return 0
+    recover_inflight_mutation(root, read_only=False)
+    return 0
+
+
+def _resolve_ledger_conflict(rp: Path, rel_issue: str, target: Path, out_scope: list | None = None) -> None:
+    '''账本-only 冲突解决：front-matter 取 ours（主/base 侧）、正文取 theirs（分支侧）。
+
+    从 index 阶段（:2:/:3:）取版本——工作区那份带冲突标记，tomllib 直接炸（实测踩过）。
+    write_scope 取并集（EZI-0006：分支里补过的写作用域不能被 base 侧覆盖）。
+    0.6.2 起同时供 cmd_merge 与合并候选树验证（F03）复用——两处语义必须一处定义。
+    '''
+    def _stage(n: int) -> str:
+        return _git(rp, 'show', f':{n}:{rel_issue}').stdout
+
+    ours, theirs = _stage(2), _stage(3)
+    if not ours.startswith(FM) or not theirs.startswith(FM):
+        die('取不到 index 阶段的账本版本（:2:/:3:）')
+    _a, fm_ours, _body_ours = ours.split(FM, 2)
+    _b, _fm_theirs, body_theirs = theirs.split(FM, 2)
+    try:
+        meta_ours = tomllib.loads(fm_ours)
+        meta_theirs = tomllib.loads(_fm_theirs)
+    except Exception as e:  # noqa: BLE001
+        die(f'账本 front-matter 解析失败：{e}')
+    scope = list(meta_ours.get('write_scope') or [])
+    for s in (meta_theirs.get('write_scope') or []):
+        if s not in scope:
+            scope.append(s)
+    if scope:
+        meta_ours['write_scope'] = scope
+    target.write_text(
+        dump_front_matter(meta_ours) + chr(10) + body_theirs.lstrip(chr(10)),
+        encoding='utf-8')
+    _git(rp, 'add', rel_issue)
+    r = _git(rp, 'commit', '-q', '--no-edit')
+    if r.returncode != 0:
+        die('提交合并失败：' + (r.stderr or r.stdout))
+
+
 def cmd_merge(args, root, cfg):
     """合并 issue 分支，并自动解决账本文件的合并冲突。
 
@@ -1458,9 +1562,13 @@ def cmd_merge(args, root, cfg):
         print(f"[warn] {w}")
 
     # 证据指针可落地（0.6.0）：PASS 证据指向的日志必须真实存在，否则"可复核"是空话。
-    for line in gate_evidence(iss, tier="", sha=head):
+    # 0.6.2/F15：tree 绑定后有效证据可能在旧 sha 上——检查范围 = 当前树的有效行
+    for line in gate_evidence(iss, tier="", sha=""):
         if " PASS " not in line:
             continue
+        if not (f"tree={tree}" in line and "clean=yes" in line
+                and f"wfk={__version__}" in line):
+            continue          # 无效/过期行不检查（它们本来就不算数）
         mlog = re.search(r"log=(\S+)", line)
         if mlog and not (root / mlog.group(1)).is_file():
             die(f"{iss.id} 的 PASS 证据指向不存在的日志：{mlog.group(1)}\n"
@@ -1470,13 +1578,22 @@ def cmd_merge(args, root, cfg):
     # 盲评时效（0.6.0）：评的是哪个提交，就只对那个提交有效。旧实现只存不校验：
     # A 提交上 PASS、分支推进到 B，也能带着旧结论合并（评审 E-10g 后半）。
     reviews = list(m.get("reviews") or [])
-    if reviews and not (m.get("review_waived_by") or "").strip():
-        if not any(":PASS" in str(e) and f"@{head}" in str(e) for e in reviews):
-            die(f"{iss.id} 有盲评记录，但没有绑定当前提交 @{head} 的 PASS ——\n"
-                f"  重评：wfk review {iss.id} --verdict PASS --by <谁> --note \"<理由>\"\n"
-                f"  或由用户在 front-matter 写 review_waived_by = \"<名字>\" 显式豁免（合并汇报里写明）。")
-
-    # 配置漂移：改了尺子就必须有人签字（工人不能自审）
+    if reviews and not (m.get('review_waived_by') or '').strip():
+        # 0.6.2（外部评审 R11/F06）：同提交的**最新一条**评审定夺——旧实现只要
+        # 历史上存在任意 PASS 就放行，后来的 BLOCK 被无视。
+        at_head = [str(e) for e in reviews if f'@{head}' in str(e)]
+        latest = at_head[-1] if at_head else ''
+        if ':BLOCK' in latest:
+            die(f'{iss.id} 当前提交 @{head} 的最新盲评是 BLOCK：{latest[:90]}' + chr(10) + '解除需要重新评审 PASS，或由用户在 front-matter 写 review_waived_by 显式豁免。')
+        if not at_head:
+            die(f'{iss.id} 有盲评记录，但没有绑定当前提交 @{head} 的任何结论——' + chr(10) + f'  重评：wfk review {iss.id} --verdict PASS --by <谁> --note <理由>' + chr(10) + '  或由用户在 front-matter 写 review_waived_by = <名字> 显式豁免（合并汇报里写明）。')
+    else:
+        # 0.6.2/F06：没有盲评记录 ≠ 盲评 PASS——如实显示未评审；要求盲评的种类由
+        # [policy].review_required_kinds 控制（默认空 = 沿用签字链，不强制）。
+        req_kinds = [str(k) for k in (policy_cfg(cfg).get('review_required_kinds') or [])]
+        if (m.get('kind') or '') in req_kinds:
+            die(f'{iss.id} 的 kind=' + str(m.get('kind')) + ' 要求盲评，但 reviews 为空——先 wfk review。')
+        print('[review] 未评审（无盲评记录；本单正确性由门禁矩阵+签字链兜底）')
     wt = Path(m.get("worktree") or root)
     if config_drift(wt, base):
         stat = _git(rp, "diff", "--stat", f"{base}...{branch}", "--", CFG_FILE).stdout.strip()
@@ -1561,6 +1678,44 @@ def cmd_merge(args, root, cfg):
     if cur != base:
         die(f"主仓当前在 {cur}，不是 {base}；切过去再合")
 
+    # -- 合并候选树验证（0.6.2，外部评审 R10/F03）：验证的是「合并后的组合」，
+    # 不是分支 HEAD——两个单独合法、组合非法的改动必须在这里被拦下。
+    # base 在此冻结；期间主干被推进 = 候选结论作废。
+    merge_steps = ((cfg.get('gate') or {}).get('merge_check') or {}).get('steps') or []
+    if merge_steps:
+        base_sha = _git(rp, 'rev-parse', 'HEAD').stdout.strip()
+        cand = root / '.wf' / ('merge-check-' + iss.id + '-' + time.strftime('%Y%m%d-%H%M%S'))
+        r_add = subprocess.run(
+            ['git', '-C', str(rp), '-c', 'core.quotepath=false',
+             'worktree', 'add', '--detach', str(cand), base_sha],
+            capture_output=True, text=True)
+        if r_add.returncode != 0:
+            die('候选树 worktree 建立失败：' + r_add.stderr.strip()[:200])
+        try:
+            r_merge = _git(cand, 'merge', '--no-ff', branch, '-m', f'merge-check: {iss.id}')
+            if r_merge.returncode != 0:
+                conflicted = [c.strip().strip(chr(34)) for c in
+                              _git(cand, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
+                              if c.strip()]
+                if rel_issue and conflicted == [rel_issue]:
+                    _resolve_ledger_conflict(cand, rel_issue, cand / rel_issue)
+                else:
+                    die(f'{iss.id} 候选合并冲突（不是账本-only）：{conflicted[:5]}——合并前必须人工处理')
+            print(f'[merge-check] 候选树 {cand.name}（base @{base_sha[:8]} + {branch}）跑 {len(merge_steps)} 个步骤')
+            for st in merge_steps:
+                if run_step(root, cfg, cand, iss, st, tier='merge_check') == 'fail':
+                    die(f'{iss.id} 合并候选树验证失败（步骤 ' + str(st.get('name')) + '）——'
+                        f'两个单独合法的改动组合后不合法（外部评审 R10），先修组合问题再合并。')
+        finally:
+            subprocess.run(['git', '-C', str(rp), 'worktree', 'remove', '--force', str(cand)],
+                           capture_output=True, text=True)
+            subprocess.run(['git', '-C', str(rp), 'worktree', 'prune'], capture_output=True)
+        if _git(rp, 'rev-parse', 'HEAD').stdout.strip() != base_sha:
+            die(f'{iss.id} 合并检查期间主干被推进——候选结论作废，重新执行 wfk merge。')
+    else:
+        print('[merge-check] 未配置 [gate.merge_check] 步骤——合并候选树未经验证',
+              '（在 workflow.toml 配置后启用）')
+
     res = _git(rp, "merge", "--no-ff", branch, "-m", f"merge: {iss.id} {m.get('title', '')}".strip())
     if res.returncode == 0:
         print(f"{iss.id} 已合并（{branch} → {base}）")
@@ -1585,34 +1740,8 @@ def cmd_merge(args, root, cfg):
         die(f"合并失败，冲突文件：{conflicted or '(未知)'}；代码冲突必须人工处理，本命令只解账本冲突")
 
     # 必须从 index 阶段取版本——工作区那份带 <<<<<<< 标记，tomllib 直接炸（实测踩过）
-    def _stage(n: int) -> str:
-        return _git(rp, "show", f":{n}:{rel_issue}").stdout
-
-    ours, theirs = _stage(2), _stage(3)
-    if not ours.startswith(FM) or not theirs.startswith(FM):
-        die("取不到 index 阶段的账本版本（:2:/:3:）")
-    _a, fm_ours, _body_ours = ours.split(FM, 2)
-    _b, _fm_theirs, body_theirs = theirs.split(FM, 2)
-    try:
-        meta_ours = tomllib.loads(fm_ours)
-        meta_theirs = tomllib.loads(_fm_theirs)
-    except Exception as e:
-        die(f"账本 front-matter 解析失败：{e}")
-    # write_scope 取并集：分支里补过的写作用域不能被主仓那侧覆盖掉（EZI-0006 实测）
-    scope = list(meta_ours.get("write_scope") or [])
-    for s in (meta_theirs.get("write_scope") or []):
-        if s not in scope:
-            scope.append(s)
-    if scope:
-        meta_ours["write_scope"] = scope
-    iss.path.write_text(
-        dump_front_matter(meta_ours) + "\n" + body_theirs.lstrip("\n"), encoding="utf-8"
-    )
-    _git(rp, "add", rel_issue)
-    r = _git(rp, "commit", "-q", "--no-edit")
-    if r.returncode != 0:
-        die("提交合并失败：" + (r.stderr or r.stdout))
-    print(f"{iss.id} 已合并；账本冲突已按「front-matter 取主仓 / 正文取分支」解决")
+    # 0.6.2：逻辑提取为 _resolve_ledger_conflict（与候选树验证共用一份语义）。
+    _resolve_ledger_conflict(rp, rel_issue, iss.path)
     # merge 回执（同干净路径）：重读账本，别拿旧正文覆盖刚解完冲突的合并结果
     fresh = Issue(iss.path)
     fresh.meta["merged_by"] = "wfk-merge"
@@ -1930,6 +2059,11 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_stats)
 
+    p = sub.add_parser("recover", help="摆回即红残留标记：预览（默认）/ --force 强制还原")
+    p.add_argument("--force", action="store_true",
+                   help="按标记路径 git checkout HEAD（丢弃当前改动，用户已确认）")
+    p.set_defaults(fn=cmd_recover)
+
     p = sub.add_parser("review", help="记录一次盲评结果（不翻状态）")
     p.add_argument("id")
     p.add_argument("--verdict", required=True, help="PASS 或 BLOCK")
@@ -1974,40 +2108,176 @@ def main(argv=None):
         return cmd_selftest(args)
     root = Path(args.root).resolve() if args.root else find_root(Path.cwd())
     cfg = load_cfg(root)
-    recover_inflight_mutation(root)
+    if args.cmd == "recover":
+        # 显式恢复命令自带安全闸（--force 才动文件），不走自动恢复。
+        return cmd_recover(args, root, cfg)
+    # 0.6.2（外部评审 R16）：只读命令绝不触发恢复——查询不能 checkout 掉工作区。
+    read_only = args.cmd in ("list", "scan", "stats") or (
+        args.cmd == "gate" and str(getattr(args, "tier", "") or "").lower() == "status")
+    recover_inflight_mutation(root, read_only=read_only)
     return args.fn(args, root, cfg)
 
 
-def recover_inflight_mutation(root: Path) -> None:
-    """救回「摆回即红」被强杀后残留的变异态。
+def recover_inflight_mutation(root: Path, read_only: bool = False) -> None:
+    """救回「摆回即红」被强杀后残留的变异态（0.6.2 安全化）。
 
     `scripts/revert_check.py` 在变异前写 `.wf/gate/revert-inflight.json`，正常结束会删。
-    进程被 kill -9 / 前台超时杀掉时 finally 跑不到，源码会**留在摆回态**——
-    工作区于是看起来"被改坏了"。这里在任何 wfk 子命令前兜底还原。
+    进程被 kill -9 / 前台超时杀掉时 finally 跑不到，源码会**留在摆回态**。
 
-    只还原 marker 里登记的那几个路径（`git checkout HEAD -- <path>`），不碰其它改动。
+    0.6.2 前的问题（外部评审 R16）：恢复无条件跑在**每个**子命令前，包括
+    list/scan/stats 这类只读命令——查询也能 `git checkout` 掉工作区里未提交的新
+    内容。现在：
+
+    * 只读命令（list/scan/stats/gate status）**绝不还原**，只提示标记存在；
+    * 变异进程（marker 里的 pid）还活着 → 不还原（它自己会收尾）；
+    * 标记带 `files:[{path, mutated_sha256}]`（revert_check v2 起）→ 当前内容
+      == 记录的变异哈希才 checkout；不符 = 有人写了新内容，**拒绝覆盖**；
+    * 旧格式标记（只有 paths）不自动 checkout——哈希未知时自动恢复等于赌，
+      改走显式 `wfk recover --force`；
+    * 逐路径报结果，部分拒绝/失败不删标记、不谎报全部恢复。
     """
     marker = root / ".wf" / "gate" / "revert-inflight.json"
     if not marker.is_file():
         return
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
-        paths = [p for p in (data.get("paths") or []) if isinstance(p, str)]
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] {marker} 解析失败（{exc}），请手工检查工作区", file=sys.stderr)
         return
+    if read_only:
+        print(f"[recover-skip] 只读命令不自动还原（发现标记 pid={data.get('pid')}，"
+              f"用 wfk recover 查看处置）")
+        return
+    pid = data.get("pid")
+    if pid and _pid_alive(int(pid)):
+        print(f"[recover-skip] 变异进程 pid={pid} 仍在运行，不动工作区（它自己会收尾）")
+        return
+    entries = data.get("files")
+    if entries:
+        # v2 标记：带 mutated_sha256 的逐文件哈希预检
+        done, refused, failed = [], [], []
+        for e in entries:
+            p = e.get("path")
+            want = e.get("mutated_sha256")
+            if not isinstance(p, str) or not isinstance(want, str):
+                refused.append((p, "标记条目缺 path/mutated_sha256"))
+                continue
+            cur = _file_sha256(root / p)
+            if cur is None:
+                if _git(root, "status", "--porcelain", "--", p).stdout.strip():
+                    failed.append((p, "文件已不存在但有 git 状态残留"))
+                else:
+                    done.append(p)  # 路径本来就干净/没 checkout 出来过
+                continue
+            if cur == want:
+                r = subprocess.run(
+                    ["git", "-C", str(root), "-c", "core.quotepath=false",
+                     "checkout", "HEAD", "--", p], capture_output=True, text=True)
+                (done if r.returncode == 0 else failed).append(
+                    p if r.returncode == 0 else (p, r.stderr.strip()[:120]))
+            else:
+                refused.append((p, "当前内容与标记记录的变异不一致（可能有新写入的工作）"))
+        for p in done:
+            print(f"  OK   还原 {p}")
+        for p, why in refused:
+            print(f"  STOP {p} —— {why}")
+        for p, why in failed:
+            print(f"  FAIL {p} —— {why}")
+        if refused or failed:
+            print(f"[recover] {len(done)} 个已还原；{len(refused) + len(failed)} 个未动——"
+                  f"标记保留（{marker.relative_to(root)}）。确信要覆盖：wfk recover --force")
+            return
+        marker.unlink(missing_ok=True)
+        print(f"[recover] 已还原 {len(done)} 个文件并清除标记。")
+        return
+    # 旧格式（只有 paths，无哈希）：自动恢复等于赌当前脏内容就是那次变异。
+    paths = [p for p in (data.get("paths") or []) if isinstance(p, str)]
     if not paths:
         marker.unlink(missing_ok=True)
         return
-    print(f"[recover] 发现未完成的「摆回即红」变异（tag={data.get('tag')} pid={data.get('pid')}），"
-          f"先还原 {len(paths)} 个文件：")
+    print(f"[recover] 标记是旧格式（无 mutated 哈希，tag={data.get('tag')} pid={pid}），"
+          f"涉及 {len(paths)} 个文件：")
     for p in paths:
-        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
-                            "checkout", "HEAD", "--", p], capture_output=True, text=True)
+        dirty = bool(_git(root, "status", "--porcelain", "--", p).stdout.strip())
+        print(f"  {'脏' if dirty else '净'} {p}")
+    print("不自动覆盖——确认后用 `wfk recover --force`（会按标记路径 git checkout HEAD）。")
+    return
+
+
+def recover_inflight_force(root: Path) -> None:
+    """显式强制恢复（用户确认过当前脏内容可丢弃）。"""
+    marker = root / ".wf" / "gate" / "revert-inflight.json"
+    if not marker.is_file():
+        print("[recover] 没有残留标记。")
+        return
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        die(f"{marker} 解析失败（{exc}），请手工检查工作区")
+    pid = data.get("pid")
+    if pid and _pid_alive(int(pid)):
+        die(f"变异进程 pid={pid} 还活着——先等它结束（或人工处理），--force 也不覆盖正在跑的变异")
+    paths = [p for p in (data.get("paths") or []) if isinstance(p, str)] or \
+        [e.get("path") for e in (data.get("files") or []) if isinstance(e, dict) and isinstance(e.get("path"), str)]
+    if not paths:
+        marker.unlink(missing_ok=True)
+        print("[recover] 标记里没有路径，已清除。")
+        return
+    print(f"[recover] 强制还原 {len(paths)} 个文件（用户已确认可丢弃当前改动）：")
+    bad = []
+    for p in paths:
+        r = subprocess.run(
+            ["git", "-C", str(root), "-c", "core.quotepath=false",
+             "checkout", "HEAD", "--", p], capture_output=True, text=True)
         print(f"  {'OK ' if r.returncode == 0 else 'FAIL'} {p}"
               + ("" if r.returncode == 0 else f"  {r.stderr.strip()[:120]}"))
+        if r.returncode != 0:
+            bad.append(p)
+    if bad:
+        print(f"[recover] {len(bad)} 个路径还原失败，标记保留。")
+        return
     marker.unlink(missing_ok=True)
-    print("[recover] 已还原并清除标记；如果这不是你预期的状态，先 `git status` 确认。")
+    print("[recover] 已还原并清除标记。")
+
+
+def _pid_alive(pid: int) -> bool:
+    """跨平台进程活性（stdlib/ctypes，不引第三方）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                if code.value != STILL_ACTIVE:
+                    return False
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _file_sha256(path: Path) -> str | None:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
 
 
 if __name__ == "__main__":

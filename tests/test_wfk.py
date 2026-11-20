@@ -35,6 +35,7 @@ import unittest
 from pathlib import Path
 
 WFK = Path(__file__).resolve().parents[1] / "wfk.py"
+NL = chr(10)   # 0.6.2 回归用：写文件时换行的显式构造
 
 CFG = """project = "st"
 id_prefix = "T"
@@ -103,6 +104,10 @@ class Base(unittest.TestCase):
         (self.root / "docs/issues/_template.md").write_text(TEMPLATE, encoding="utf-8")
         self._write_cfg()
         self.git("init", "-q", "-b", "main")
+        # 0.6.2：显式关行尾转换——平台/git 版本的 autocrlf 差异曾让账本 3-way 合并
+        # 在外部环境产生冲突（同测试在本机绿、在 git 2.55/Py3.13 下红）。
+        self.git("config", "core.autocrlf", "false")
+        self.git("config", "core.eol", "lf")
         self.git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
         self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init")
 
@@ -115,9 +120,15 @@ class Base(unittest.TestCase):
             CFG.format(wt=(self.tmp / "wt").as_posix()) + extra, encoding="utf-8")
 
     def git(self, *args, cwd=None) -> str:
-        return subprocess.run(["git", "-C", str(cwd or self.root), *args],
-                              capture_output=True, text=True, encoding="utf-8",
-                              errors="replace").stdout.strip()
+        # 0.6.2：外部评审发现夹具吞 returncode——git 失败时测试拿冲突标记当正常输入，
+        # 报出与真因无关的断言差（他们的环境 32/33 的根因）。失败必须立刻炸出真 stderr。
+        r = subprocess.run(["git", "-C", str(cwd or self.root), *args],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace")
+        if r.returncode != 0:
+            self.fail(f"git {' '.join(str(a) for a in args[:4])} 失败(rc={r.returncode})："
+                      f"{(r.stderr or r.stdout).strip()[:300]}")
+        return r.stdout.strip()
 
     def commit_all(self, msg: str, cwd=None):
         self.git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A", cwd=cwd)
@@ -639,19 +650,28 @@ class Base(unittest.TestCase):
         用户签字（manual_merged_by）+ --manual-merge 才能收尾。"""
         iid = self.new_issue("手工合并", kind="hygiene", scope="src/x.py")
         self.wfk("approve", iid)
-        self.commit_all("账本入账 base")     # 分叉点带上账本：手工 merge 才是内容级 3-way，不 ADD/ADD 冲突
+        self.commit_all("账本入账 base")     # 分叉点带上账本：手工 merge 才是内容级 3-way
         self.wfk("start", iid, "--owner", "st")
         wt = self.wt(iid)
-        src_wt = next((wt / "docs/issues").glob(f"{iid}-*.md"))   # worktree 里这份 == 分叉点版本
-        body = src_wt.read_text(encoding="utf-8")
+        self.wfk("gate", iid, "g1", cwd=wt)                       # 证据写主仓账本
+        self.commit_all("账本入账")                                # 主仓：front-matter 变化（evidence/status）
+        # 0.6.2 夹具修正：账本只有 16 行，主仓 FM 变化与分支正文变化落在同一个合并
+        # hunk——两侧各改一边必然冲突（外部环境 32/33 的真因，本机此前是「冲突后
+        # 碰巧对上断言」绿）。真实流程是「账本双份同步」：工人把主仓账本（含 gate
+        # 证据）同步进 worktree 再改正文——两侧 FM 变更一致，3-way 干净合并。
+        src_wt = next((wt / "docs/issues").glob(f"{iid}-*.md"))
+        main_ledger = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        body = main_ledger.read_text(encoding="utf-8")
         body = body.replace("（开工时留空；关闭前必填。）",
                             "在扉页首段插入 pageBreakBefore，让封面与扉页各占一页，不动节结构。")
         body = body.replace("（关闭前必填。）",
                             "prod-p2 从 9.9KB 空页变成 67KB；渲染前 3 页无空白页。")
-        src_wt.write_text(body, encoding="utf-8")                  # 分支只动正文，front-matter 不碰
-        self.commit_all("补账本正文", cwd=wt)
-        self.wfk("gate", iid, "g1", cwd=wt)                       # 证据写主仓账本
-        self.commit_all("账本入账")                                # 主仓：front-matter 变化（evidence/status）
+        # Path.write_text 走 universal newline 转换（LF→CRLF）——副本行尾与主仓
+        # 不同，git 视全文件改动，3-way 必冲突（0.6.2 找到的真因，autocrlf 管不住它）。
+        # 凡写账本副本一律 newline='' 保真。
+        with open(src_wt, "w", encoding="utf-8", newline="") as f:
+            f.write(body)
+        self.commit_all("补账本正文（同步主仓账本）", cwd=wt)
         self.git("merge", "--no-ff", f"feat/{iid}", "-m", "manual merge")
         code, out = self.wfk("finish", iid, "--merged")
         self.assertEqual(code, 1, out)
@@ -702,3 +722,209 @@ class Base(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+class Regression062(Base):
+    '''0.6.2：外部评审（gpt6.2 astra）19 个反例的正式回归——修复后必须全部拒绝错误行为。'''
+
+    def _marker_write(self, data: dict) -> None:
+        d = self.root / '.wf' / 'gate'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'revert-inflight.json').write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+
+    def test_readonly_never_recovers(self):
+        '''F01/R16：存活 PID 标记下只读命令 0 字节改动，标记保留。'''
+        iid = self.new_issue('只读恢复', scope='src/**')
+        (self.root / 'src/x.py').write_text('# uncommitted work', encoding='utf-8')
+        before = (self.root / 'src/x.py').read_text(encoding='utf-8')
+        self._marker_write({'tag': 't', 'pid': os.getpid(), 'paths': ['src/x.py']})
+        code, out = self.wfk('list')
+        self.assertEqual(code, 0, out)
+        self.assertIn('recover-skip', out)
+        self.assertEqual((self.root / 'src/x.py').read_text(encoding='utf-8'), before)
+        self.assertTrue((self.root / '.wf/gate/revert-inflight.json').is_file())
+
+    def test_recovery_live_pid_untouched(self):
+        '''F01：变异进程还活着 → 状态命令也不动工作区（它自己会收尾）。'''
+        iid = self.new_issue('活进程', scope='src/**')
+        (self.root / 'src/x.py').write_text('# mutated-stale', encoding='utf-8')
+        self._marker_write({'tag': 't', 'pid': os.getpid(), 'paths': ['src/x.py']})
+        code, out = self.wfk('approve', iid)
+        self.assertEqual(code, 0, out)
+        self.assertIn('仍在运行', out)
+        self.assertEqual((self.root / 'src/x.py').read_text(encoding='utf-8'), '# mutated-stale')
+        self.assertTrue((self.root / '.wf/gate/revert-inflight.json').is_file())
+
+    def test_recovery_hash_match_restores(self):
+        '''F01：v2 标记 + 当前内容==记录变异哈希 → 自动还原到 HEAD、删标记。'''
+        import hashlib
+        iid = self.new_issue('哈希匹配', scope='src/**')
+        mutated = '# mutated'
+        (self.root / 'src/x.py').write_text(mutated, encoding='utf-8')
+        self._marker_write({'tag': 't', 'pid': 0, 'files': [
+            {'path': 'src/x.py', 'mutated_sha256': hashlib.sha256(mutated.encode()).hexdigest()}]})
+        code, out = self.wfk('approve', iid)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.root / 'src/x.py').read_text(encoding='utf-8'), '# good' + NL)
+        self.assertFalse((self.root / '.wf/gate/revert-inflight.json').is_file())
+
+    def test_recovery_new_content_refused(self):
+        '''F01：当前内容 != 记录变异（有人写了新内容）→ 拒绝覆盖、标记保留。'''
+        import hashlib
+        iid = self.new_issue('新内容拒绝', scope='src/**')
+        (self.root / 'src/x.py').write_text('# someone new work', encoding='utf-8')
+        self._marker_write({'tag': 't', 'pid': 0, 'files': [
+            {'path': 'src/x.py', 'mutated_sha256': hashlib.sha256(b'# mutated').hexdigest()}]})
+        code, out = self.wfk('approve', iid)
+        self.assertEqual(code, 0, out)
+        self.assertIn('STOP', out)
+        self.assertEqual((self.root / 'src/x.py').read_text(encoding='utf-8'), '# someone new work')
+        self.assertTrue((self.root / '.wf/gate/revert-inflight.json').is_file())
+
+    def test_step_mutating_worktree_is_invalid_run(self):
+        '''F02/R09：步骤运行中改源码、退出 0 → 记 FAIL 不记 clean PASS。'''
+        mut = ['import pathlib', chr(34) + 'pathlib.Path(' + chr(39) + 'src/x.py' + chr(39) + ').write_text(' + chr(39) + '# mutated' + chr(39) + ')' + chr(34)]
+        (self.root / 'mutator.py').write_text('import pathlib' + NL + 'import ' + chr(34) + chr(34) + chr(34) + NL, encoding='utf-8')
+        mut_src = NL.join([
+            'import pathlib',
+            'target = ' + chr(34) + 'src/x.py' + chr(34),
+            'content = ' + chr(34) + '# mutated' + chr(34),
+            'pathlib.Path(target).write_text(content)',
+        ])
+        (self.root / 'mutator.py').write_text(mut_src + NL, encoding='utf-8')
+        self._write_cfg(extra=NL + '[[gate.g2.steps]]' + NL + 'name = ' + chr(34) + 'mutate' + chr(34) + NL
+                        + 'cmd = ' + chr(34) + '{py} mutator.py' + chr(34) + NL + 'timeout = 60' + NL)
+        self.commit_all('cfg+mutator 入提交树（worktree 检出自提交树）')
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk('gate', iid, 'g2', '--doc', str(self.root / 'x.docx'), cwd=wt)
+        self.assertIn('FAIL', out)
+        self.assertIn('指纹不一致', out)
+        ev = NL.join(str(e) for e in self.issue_meta(iid).get('evidence') or [])
+        self.assertIn('G:g2:mutate FAIL', ev)
+        self.assertNotIn('G:g2:mutate PASS', ev)
+
+    def test_step_env_applied_in_gate(self):
+        '''F14/R14：步骤 env 空值=从子进程环境删除该变量（gate 与 verify 同语义）。'''
+        probe_src = NL.join([
+            'import os, sys',
+            'sys.exit(1 if os.environ.get(' + chr(34) + 'WFK_T14_VAR' + chr(34) + ') is not None else 0)',
+        ])
+        (self.root / 'env_probe.py').write_text(probe_src + NL, encoding='utf-8')
+        extra = (NL + '[[gate.g2.steps]]' + NL + 'name = ' + chr(34) + 'envprobe' + chr(34) + NL
+                 + 'cmd = ' + chr(34) + '{py} env_probe.py' + chr(34) + NL
+                 + 'env = { WFK_T14_VAR = ' + chr(34) + chr(34) + ' }' + NL
+                 + 'timeout = 60' + NL)
+        self._write_cfg(extra=extra)
+        self.commit_all('cfg: 附加门禁步骤入提交树')
+        os.environ['WFK_T14_VAR'] = 'X'
+        try:
+            iid = self.new_started()
+            wt = self.wt(iid)
+            self.wfk('gate', iid, 'g2', '--doc', str(self.root / 'x.docx'), cwd=wt)
+            ev = NL.join(str(e) for e in self.issue_meta(iid).get('evidence') or [])
+            self.assertIn('G:g2:envprobe PASS', ev)
+        finally:
+            os.environ.pop('WFK_T14_VAR', None)
+
+    def test_latest_block_overrides_pass(self):
+        '''F06/R11：同提交先 PASS 后 BLOCK → merge 必须拒绝（最新结论定夺）。'''
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk('gate', iid, 'g1', cwd=wt)
+        self.fill_branch_body(iid)
+        self.wfk('review', iid, '--verdict', 'PASS', '--by', 'a', '--note', 'first look')
+        self.wfk('review', iid, '--verdict', 'BLOCK', '--by', 'a',
+                 '--note', '组合问题：该修复与主干新改动语义冲突')
+        code, out = self.wfk('merge', iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn('最新盲评是 BLOCK', out)
+
+    def test_combined_invalid_merge_blocked(self):
+        '''F03/R10：两侧各自合法、组合非法 → 候选树验证拦下，主干不动。'''
+        (self.root / 'src/y.py').write_text('Y = 1' + NL, encoding='utf-8')
+        (self.root / 'src/x.py').write_text('X = 1' + NL, encoding='utf-8')
+        self.commit_all('base: X=1 Y=1')
+        combo_src = NL.join([
+            'import pathlib, sys',
+            'x = int(pathlib.Path(' + chr(34) + 'src/x.py' + chr(34) + ').read_text().split(' + chr(34) + '=' + chr(34) + ')[1])',
+            'y = int(pathlib.Path(' + chr(34) + 'src/y.py' + chr(34) + ').read_text().split(' + chr(34) + '=' + chr(34) + ')[1])',
+            'sys.exit(1 if x + y > 3 else 0)',
+        ])
+        (self.root / 'combo.py').write_text(combo_src + NL, encoding='utf-8')
+        extra = (NL + '[[gate.merge_check.steps]]' + NL + 'name = ' + chr(34) + 'combo' + chr(34) + NL
+                 + 'cmd = ' + chr(34) + '{py} combo.py' + chr(34) + NL + 'timeout = 60' + NL)
+        self._write_cfg(extra=extra)
+        iid = self.new_started()
+        wt = self.wt(iid)
+        (wt / 'src/x.py').write_text('X = 2' + NL, encoding='utf-8')
+        self.commit_all('X 1->2', cwd=wt)
+        self.wfk('gate', iid, 'g1', cwd=wt)
+        self.fill_branch_body(iid)
+        (self.root / 'src/y.py').write_text('Y = 2' + NL, encoding='utf-8')
+        self.commit_all('Y 1->2')
+        main_before = self.git('rev-parse', 'HEAD')
+        code, out = self.wfk('merge', iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn('合并候选树验证失败', out)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), main_before)
+
+    def test_ledger_only_commit_keeps_evidence(self):
+        '''F15/R15：分支纯账本提交（源码树不动）→ 证据仍有效直接可合；0.6.1 会烧证据。'''
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk('gate', iid, 'g1', cwd=wt)
+        self.fill_branch_body(iid)   # 只提交账本正文，src/ 一字未动
+        code, out = self.wfk('merge', iid)   # 不重跑 g1：0.6.1 必拒，0.6.2 放行
+        self.assertEqual(code, 0, out)
+        receipt = str(self.issue_meta(iid).get('merge_receipt') or '')
+        self.assertTrue(receipt.startswith('wfk@'), receipt)
+
+    def test_newline_title_roundtrip(self):
+        '''F11/R06：标题带换行 → 账本仍合法 TOML 且标题往返保真（0.6.1 写废文件）。'''
+        title = '标题带换行' + NL + '第二行'
+        iid = self.new_issue(title, scope='src/**')
+        self.assertEqual(self.issue_meta(iid).get('title'), title)
+
+    def test_atomic_write_invalid_keeps_original(self):
+        '''F11/R06：非法新内容 → 原文件逐字节不变（先校验后替换）。'''
+        sys.path.insert(0, str(WFK.parent))
+        import wfk
+        f = self.root / 'docs/issues' / 'zz-atomic-probe.md'
+        good = '+++' + NL + 'id = ' + chr(34) + 'zz' + chr(34) + NL + '+++' + NL + 'body'
+        f.write_text(good, encoding='utf-8')
+        bad = '+++' + NL + 'bad = [' + NL + '+++' + NL + 'body'
+        try:
+            wfk._atomic_write(f, bad)
+            self.fail('非法内容必须 die')
+        except SystemExit:
+            pass
+        self.assertEqual(f.read_text(encoding='utf-8'), good)
+
+    def test_concurrent_issue_save_refused(self):
+        '''F11/R07：两份旧快照互相保存 → 后者拒绝覆盖并要求重读（不静默吞证据）。'''
+        sys.path.insert(0, str(WFK.parent))
+        import wfk
+        f = self.root / 'docs/issues' / 'zz-concurrent-probe.md'
+        f.write_text('+++' + NL + 'id = ' + chr(34) + 'zz2' + chr(34) + NL + '+++' + NL + 'body', encoding='utf-8')
+        a = wfk.Issue(f)
+        b = wfk.Issue(f)
+        a.meta['title'] = 'A'
+        a.save()
+        b.meta['title'] = 'B'
+        try:
+            b.save()
+            self.fail('后写者必须拒绝')
+        except SystemExit:
+            pass
+        self.assertEqual(wfk.Issue(f).meta.get('title'), 'A')
+
+    def test_default_engine_matrix_includes_g2(self):
+        '''F07/R01：默认 engine 完成矩阵含 g2（docstring 承诺兑现）；显式配置让位。'''
+        sys.path.insert(0, str(WFK.parent))
+        import wfk
+        self.assertIn('g2', wfk.required_tiers({}, 'engine'))
+        self.assertNotIn('g2', wfk.required_tiers({}, 'measure'))
+        self.assertEqual(wfk.required_tiers({'policy': {'required_tiers':
+            {'engine': ['g0']}}}, 'engine'), ['g0', 'g1', 'g1.5'])
