@@ -720,6 +720,11 @@ def pick_tests(root: Path, cfg: dict, wt: Path, files: list[str]) -> str:
                 picked.extend(expand(root, wt, pat))
     # 0.6.3/R04（F09）：**任何**改动文件不在映射覆盖内（且不是测试文件本身）→ 回退默认全量。
     # 旧实现在「部分命中」时只跑命中的子集，未映射的改动静默逃过测试。
+    # 0.6.3 补丁：账本目录与 workflow.toml 不算「未映射源码」——账本提交不触发测试面
+    # （树指纹同口径已排除账本目录）；cfg 改动走 gate_config_change 签字路径，不走 tests.map。
+    _issue_dir = (cfg.get('issue_dir') or 'docs/issues').strip('/') + '/'
+    files = [f for f in files
+             if not f.startswith(_issue_dir) and f != 'workflow.toml']
     strict = bool((cfg.get('tests') or {}).get('strict_map', True))
     tdir = ((cfg.get('tests') or {}).get('dir') or 'tests').strip('/')
     if strict and picked:
