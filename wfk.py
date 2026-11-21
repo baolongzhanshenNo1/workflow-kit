@@ -18,14 +18,13 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from datetime import date
 from pathlib import Path
 
 import tomllib
 
-__version__ = "0.6.2"   # 0.6.2 = 正确性修复（外部评审 19 反例）：查询只读化+恢复PID/哈希安全闸 / gate执行前后树指纹 / 候选合并树验证 / BLOCK翻案 / 账本先校验后替换+乐观并发 / 步骤env接线 / 证据tree绑定（纯账本提交不再烧证据）/ 默认engine矩阵补g2；0.6.1 = 证据层名归一；0.6.0 = 审计链耐久
+__version__ = "0.6.3"
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -90,6 +89,14 @@ def required_tiers(cfg: dict, kind: str) -> list[str]:
     return out
 
 
+def _steps_signature(cfg: dict, tier: str) -> str:
+    '''层步骤定义签名（0.6.3/R18）：命令/条件/env 任何一项演进都算配置变了——
+    分支证据在旧配置下跑的，合并后配置不同则证据不能跟着进主干。'''
+    keys = ('name', 'cmd', 'env', 'when_scope', 'cwd', 'serial', 'ok_exit')
+    return json.dumps([{k: s.get(k) for k in keys} for s in tier_steps(cfg, tier)],
+                      ensure_ascii=False, sort_keys=True)
+
+
 def tier_steps(cfg: dict, tier: str) -> list[dict]:
     """TOML 里 g1.5 只能写成 [[gate.g1_5.steps]]。"""
     return ((cfg.get("gate") or {}).get(tier.replace(".", "_")) or {}).get("steps") or []
@@ -148,9 +155,15 @@ def validate_verification(items) -> list[str]:
         body = m.group(2).strip()
         if body.upper().startswith("MANUAL:"):
             low = body.lower()
-            if "by=" not in low or "how=" not in low:
-                problems.append(f"A{m.group(1)} 的 MANUAL 必须同时给 by= 与 how= → {body[:60]}")
+            _by = re.search(r"by\s*=\s*([^\s]+)", body)
+            _how = re.search(r"how\s*=\s*(.+\S)", body)
+            if not _by or not _how:
+                problems.append(f"A{m.group(1)} 的 MANUAL 必须同时给非空 by= 与 how= → {body[:60]}")
             continue
+        # 0.6.3/F12：可执行断言**建议**带 @step:<层>.<步骤> 绑定（merge 时硬性要求，见
+        # assertion_coverage——有门禁步骤跑过的断言必须绑定执行证据，纯手跑的写 MANUAL）。
+        if not re.search(r"@step:\s*[A-Za-z0-9_]+\.[A-Za-z0-9_-]+", body):
+            print(f"  [next] A{m.group(1)} 可执行断言记得绑 @step:<层>.<步骤>（merge 时硬性要求）")
         words = body.split()
         token = words[0].strip("`") if words else ""
         if token not in CMD_TOKENS:
@@ -426,113 +439,103 @@ def lock_dir(root: Path) -> Path:
 
 
 class Lock:
-    """串行资源锁。
+    '''串行资源锁（0.6.3：OS 级互斥原语）。
 
-    0.6.0 原子化：获取走 O_CREAT|O_EXCL（独占创建，两个进程同时抢只有一个成功）；
-    回收/释放前先验 token（compare-and-delete）。旧实现「检查→直接写文件」有 TOCTOU，
-    释放也不看锁还是不是自己的——A 的僵尸锁被 B 回收后，A 结束时会把 B 的锁删掉
-    （外部评审 F-07 指出，单机单人下低频但真实）。
-    """
+    0.6.0-0.6.2 用「O_EXCL 创建 + token + 心跳 + 墓碑回收」——外部评审 R02/R03
+    复现了两类真竞争：① 同 issue 的第二个申请者把**活动锁**当残留回收（两把锁同时
+    held）；② 墓碑 rename 与并发重建交错，旧 owner 能删掉新 owner 的锁。读-改-写
+    协议修补到天荒地老也证不出互斥。0.6.3 直接换 OS 原语：
+
+    * Windows ``msvcrt.locking`` / POSIX ``fcntl.flock``——**获取即互斥**
+      （同进程两个句柄抢同一文件也会拒，R02 场景在原语层不可能）；
+    * 进程死亡（含 kill -9）内核关闭句柄**自动释放**——僵尸锁、心跳、墓碑、token
+      全部不再需要存在；
+    * 锁文件持久保留（下个持有者复用并覆写元数据）；活性由 OS 锁保证，
+      文件内容仅供 scan 展示。
+
+    争用语义：立即拒绝并提示记 blocked——单机单人流程里，等锁只会把两个
+    需要串行的梯次搅在一起。同 issue 二次获取同样拒绝（R02 的教训：issue id
+    不表示锁所有权）。
+    '''
 
     def __init__(self, root: Path, resource: str, issue: str):
-        self.path = lock_dir(root) / f"{resource}.lock"
+        self.path = lock_dir(root) / f'{resource}.lock'
         self.resource, self.issue = resource, issue
-        self._stop = threading.Event()
         self.held = False
-        self._acquired = 0.0
-        self.token = f"{os.getpid():x}{os.urandom(4).hex()}"
+        self._fh = None
 
-    def _payload(self) -> dict:
-        return {
-            "resource": self.resource,
-            "issue": self.issue,
-            "pid": os.getpid(),
-            "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "local",
-            "token": self.token,
-            "acquired_at": self._acquired,
-            "heartbeat_at": time.time(),
-        }
+    def _meta(self) -> bytes:
+        import json as _j
+        return _j.dumps({
+            'resource': self.resource, 'issue': self.issue, 'pid': os.getpid(),
+            'host': os.environ.get('COMPUTERNAME') or os.environ.get('HOSTNAME') or 'local',
+            'acquired_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        }, ensure_ascii=False).encode('utf-8')
 
-    def _read(self) -> dict:
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, 'a+b')
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-
-    def _reclaim(self, why: str) -> None:
-        """原子回收：先 rename 进唯一墓碑名（抢到 rename 即独占删除权），再删墓碑。
-
-        直接 unlink 有 TOCTOU：两个人同时判「僵尸」，一个先建了新锁，
-        另一个把新锁删了。rename 抢不到就说明被并发者处理过，重试 O_EXCL 即可。
-        """
-        print(f"[warn] 回收僵尸锁 {self.resource}（{why}）", file=sys.stderr)
-        tomb = self.path.with_name(self.path.name + f".dead-{os.urandom(4).hex()}")
+            fh.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            fh.close()
+            held = {}
+            try:
+                held = json.loads(self.path.read_text(encoding='utf-8'))
+            except Exception:  # noqa: BLE001
+                pass
+            die(f"资源 '{self.resource}' 正被持有（issue={held.get('issue', '?')} "
+                f"pid={held.get('pid', '?')}）——不要等，记 blocked 后换串行。{e}")
+        self._fh = fh
+        self.held = True
+        # 元数据只作展示：锁的活性由 OS 句柄保证，写失败不影响互斥
         try:
-            os.rename(self.path, tomb)
-        except OSError:
-            return            # 被并发者抢先处理，回主循环重试 O_EXCL
-        try:
-            tomb.unlink()
+            fh.seek(0)
+            fh.truncate()
+            fh.write(b'L')
+            fh.write(self._meta())
+            fh.flush()
         except OSError:
             pass
 
-    def acquire(self) -> None:
-        for _ in range(3):
-            try:
-                self._acquired = time.time()
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as f:
-                    json.dump(self._payload(), f, ensure_ascii=False)
-                self.held = True
-                threading.Thread(target=self._beat, daemon=True).start()
-                return
-            except FileExistsError:
-                cur = self._read()
-                age = time.time() - float(cur.get("heartbeat_at") or 0)
-                if age < LOCK_TTL and cur.get("issue") != self.issue:
-                    die(
-                        f"资源 '{self.resource}' 被 {cur.get('issue', '?')} 持有 "
-                        f"（心跳 {int(age)}s 前，pid {cur.get('pid')}）。不要等，记 blocked。"
-                    )
-                # 僵尸锁（心跳超时）或同 issue 残留：原子回收后重试
-                if age >= LOCK_TTL or cur.get("issue") == self.issue:
-                    self._reclaim(f"心跳 {int(age)}s 未更新" if age >= LOCK_TTL else "同 issue 残留")
-                time.sleep(0.05)
-        die(f"锁 {self.resource} 竞争失败（重试 3 次）——不要等，记 blocked。")
-
-    def _beat(self) -> None:
-        while not self._stop.wait(30):
-            try:
-                if self._read().get("token") != self.token:
-                    return    # 锁已被回收/易主，别把心跳写回别人的锁上
-                self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
-            except Exception:
-                return
-
     def release(self) -> None:
-        self._stop.set()
-        if self.held:
-            if self._read().get("token") == self.token:
-                try:
-                    self.path.unlink()
-                except OSError:
-                    pass
-            # token 不匹配 = 锁已被别人回收重建；删掉会误伤新持有者（F-07 场景），不删
+        if self._fh is not None:
+            try:
+                self._fh.seek(0)
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
         self.held = False
 
 
 def live_locks(root: Path) -> list[dict]:
+    '''锁文件元数据（仅供 scan 展示）。活性由 OS 锁保证：文件存在 ≠ 被持有，
+    持有者退出后文件保留、下个申请者直接复用。'''
     out = []
-    for p in sorted(lock_dir(root).glob("*.lock")):
+    for p in sorted(lock_dir(root).glob('*.lock')):
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            d = {"resource": p.stem, "issue": "?", "heartbeat_at": 0}
-        d["age_s"] = int(time.time() - float(d.get("heartbeat_at") or 0))
+            d = json.loads(p.read_text(encoding='utf-8'))
+        except Exception:  # noqa: BLE001
+            d = {'resource': p.stem, 'issue': '?'}
+        d.setdefault('resource', p.stem)
         out.append(d)
     return out
-
-
 # ────────────────────────── worktree / 改动文件 ──────────────────────────
 
 
@@ -628,17 +631,37 @@ def scope_match(files: list[str], scopes: list[str]) -> list[str]:
     return [f for f in files if match_any(f, scopes)]
 
 
-def _witness(pattern: str) -> str:
-    """给一个模式造一条"见证路径"，用来互测两个 scope 是否可能重叠。"""
-    parts = []
-    for p in _parts(pattern):
-        if p == "**":
-            parts.extend(["x", "y"])
-        else:
-            parts.append(p.replace("*", "x").replace("?", "x"))
-    return "/".join(parts) or "x"
+def _seg_is_literal(seg: str) -> bool:
+    return bool(seg) and not any(c in seg for c in '*?[')
 
 
+def _scopes_provably_disjoint(a: str, b: str) -> bool:
+    '''能否**证明**两个 glob 永不命中同一文件（0.6.3/R05）。
+
+    旧实现给每个 glob 造一条"见证路径"互测——只能找到部分交集，证不出不相交：
+    ``src/a*.py`` 与 ``src/*b.py`` 都能命中 ``src/ab.py``，旧算法却报"无重叠"，
+    批准阶段放行了两个会写同一文件的任务。正确姿势是保守证明：
+    逐段比较，**两段都字面且不同 → 永不交汇**；任何一段含通配/``**``/一侧提前
+    结束但另一侧还有内容 → 无法证明不相交（按可能重叠处理）。Windows 大小写
+    不敏感，比较前统一小写。
+    '''
+    pa = _parts(a)
+    pb = _parts(b)
+    if not pa or not pb:
+        return False
+    for i in range(max(len(pa), len(pb))):
+        sa = pa[i] if i < len(pa) else None
+        sb = pb[i] if i < len(pb) else None
+        if sa == '**' or sb == '**':
+            return False       # ** 覆盖任意后续段，证明不了
+        if sa is None or sb is None:
+            return True        # 一侧走完且此前全等：路径层级不同，字面不交汇
+        if sa.lower() == sb.lower():
+            continue
+        if _seg_is_literal(sa) and _seg_is_literal(sb):
+            return True        # 两段字面且不同 → 永不交汇
+        return False           # 有通配 → 保守按重叠
+    return False               # 全等 = 完全重叠
 def audit_changes(iss: "Issue", files: list[str], cfg: dict) -> list[str]:
     """改动面审计：write_scope 越界 / 禁写路径 / tests 未授权。
 
@@ -695,6 +718,21 @@ def pick_tests(root: Path, cfg: dict, wt: Path, files: list[str]) -> str:
         if scope_match(files, [entry["scope"]]):
             for pat in entry.get("tests", []):
                 picked.extend(expand(root, wt, pat))
+    # 0.6.3/R04（F09）：**任何**改动文件不在映射覆盖内（且不是测试文件本身）→ 回退默认全量。
+    # 旧实现在「部分命中」时只跑命中的子集，未映射的改动静默逃过测试。
+    strict = bool((cfg.get('tests') or {}).get('strict_map', True))
+    tdir = ((cfg.get('tests') or {}).get('dir') or 'tests').strip('/')
+    if strict and picked:
+        mapped_scopes = [e['scope'] for e in tcfg.get('map', [])]
+        unmapped = [f for f in files
+                    if not match_any(f, mapped_scopes) and not match_any(f, [f'{tdir}/**'])]
+        if unmapped:
+            print(f"[tests] {len(unmapped)} 个改动文件不在 tests.map 覆盖内（如 {unmapped[:3]}）")
+            print("[tests] 部分映射不可靠 → 回退默认全量。workflow.toml [tests].strict_map=false 可豁免（不推荐）")
+            return str(default)
+    # 改动本身就是测试文件 → 把它加进选择（新守卫必须跟着跑，而不是躲在全量后面）
+    for tf in [f for f in files if match_any(f, [f'{tdir}/**'])]:
+        picked.extend(expand(root, wt, tf))
     if picked:
         return " ".join(sorted(set(picked)))
     # 映射没命中就是全量。**不要**再加关键词兜底：那会挑出一批与改动无关的测试。
@@ -748,8 +786,22 @@ def cmd_new(args, root, cfg):
     tmpl = tpath.read_text(encoding="utf-8")
     _, _, body = tmpl.split(FM, 2)
     body = body.replace("EZI-0000", tid).replace("EZI-XXXX", tid)
-    out = root / cfg["issue_dir"] / f"{tid}-{slugify(args.title)}.md"
-    out.write_text(dump_front_matter(meta) + "\n" + body.lstrip("\n"), encoding="utf-8")
+    # 0.6.3/R07：发号-落盘**独占创建**（'x' 模式）——两个并发 wfk new 扫到同一个
+    # 最大号就会发重号；旧写法直接 write_text 覆盖，输家整张卡静默消失。
+    for _attempt in range(5):
+        out = root / cfg["issue_dir"] / f"{tid}-{slugify(args.title)}.md"
+        try:
+            with open(out, "x", encoding="utf-8", newline="") as fh:
+                fh.write(dump_front_matter(meta) + "\n" + body.lstrip("\n"))
+            break
+        except FileExistsError:
+            new_tid = next_id(root, cfg)
+            body = body.replace(tid, new_tid)
+            tid = new_tid
+            meta["id"] = tid
+            continue
+    else:
+        die("发号竞争 5 连撞——稍后重试 wfk new")
     print(f"created {out.relative_to(root)}  kind={meta['kind']}")
     if meta["kind"] == "unclassified":
         print("  [next] 在 front-matter 补 kind = engine|measure|process|hygiene —— approve 会拦 unclassified")
@@ -762,14 +814,12 @@ def cmd_new(args, root, cfg):
 
 
 def scope_overlap(a_scopes: list[str], b_scopes: list[str]) -> str | None:
-    """两个 write_scope 是否可能覆盖同一文件（保守：能证明不相交才算安全）。"""
+    '''两个 write_scope 是否可能覆盖同一文件（保守：能**证明**不相交才算安全）。'''
     for sa in a_scopes or []:
         for sb in b_scopes or []:
-            if match_any(_witness(sa), [sb]) or match_any(_witness(sb), [sa]):
+            if not _scopes_provably_disjoint(sa, sb):
                 return f"{sa} ↔ {sb}"
     return None
-
-
 def find_conflicts(issues: list[Issue], include_proposed: bool = False) -> list[tuple[str, str, str]]:
     out = []
     pool = ACTIVE | ({"proposed"} if include_proposed else set())
@@ -865,8 +915,6 @@ def cmd_scan(args, root, cfg):
         print("写作用域冲突:")
         for a, b, s in conflicts:
             print(f"  {a} × {b}: {s}")
-    for l in orphan_locks:
-        print(f"[warn] 僵尸锁 {l['resource']} 心跳已 {l['age_s']}s 未更新（issue {l.get('issue')}）")
     return 0
 
 
@@ -993,8 +1041,12 @@ def cmd_start(args, root, cfg):
         )
         print(f"[link] {dst.name} → {target}" + ("" if r.returncode == 0 else "（失败，可手动建）"))
     for step in cfg.get("bootstrap", {}).get("steps", []):
-        if step.get("when_scope") and not scope_match(m.get("write_scope", []), step["when_scope"]):
-            continue
+        # 0.6.3/R08：bootstrap 阶段还没有实际 diff，退回保守 scope 交集——能证明不相交才跳过。
+        # 旧写法拿声明 scope 当路径互测，声明 src/** + 条件 src/api/** 会被判"不涉及"。
+        if step.get("when_scope") and (m.get("write_scope") or []):
+            ws_pairs = [(s, w) for s in (m.get("write_scope") or []) for w in step["when_scope"]]
+            if all(_scopes_provably_disjoint(s, w) for s, w in ws_pairs):
+                continue
         # bootstrap 失败必须中止（以前不检查返回值，start 照样返回 0，
         # 工人进到一个依赖没装好的 worktree，之后的失败全算到代码头上——Codex F-02）
         if run_step(root, cfg, wt, iss, step) == "fail":
@@ -1049,8 +1101,13 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         return "skip"
 
     scope = iss.meta.get("write_scope", [])
-    if step.get("when_scope") and not scope_match(scope, step["when_scope"]):
-        return _skip(f"不涉及 {step['when_scope']}")
+    if step.get("when_scope"):
+        # 0.6.3/R08：条件按**实际改动文件**计算——声明 scope 之间互测会把真实相关改动
+        # 误判成"不涉及"（声明 src/**、实际改 src/api/new.py、步骤条件 src/api/**）。
+        _files_now = changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main")))
+        _involved = any(match_any(f, step["when_scope"]) for f in _files_now)
+        if not _involved:
+            return _skip(f"不涉及 {step['when_scope']}")
     cmd = step["cmd"]
     if "{doc}" in cmd and not doc:
         return _skip("需要 --doc")
@@ -1206,7 +1263,9 @@ def evidence_valid(line: str, head: str, tree: str) -> bool:
 EVIDENCE_RE = re.compile(r"^G:([^:]+):(.+?) (PASS|FAIL|SKIP)\b")
 
 
-def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tuple[str, list[str]]:
+def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str,
+              cfgid: str = "", changed: list[str] | None = None) -> tuple[str, list[str]]:
+
     """**逐步骤**判定一层是否完成。返回 (ok|incomplete, problems)。
 
     2026-11-18 修：以前一层里只要有**任意一条** PASS 就算过，于是
@@ -1232,7 +1291,10 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
         name, kind = m.group(2), m.group(3)
         raw.setdefault(name, []).append(line)
         if kind != "SKIP" and not (f"tree={tree}" in line and "clean=yes" in line
+                                   and (f"cfg={cfgid}" in line if cfgid else True)
+                                   and " log=" in line
                                    and f"wfk={__version__}" in line):
+            # 失效，评审 R12/R18）；log= 必填（PASS 无日志指针 = 不可回放，R13）。
             continue          # 旧格式 / 别的树 / 别的尺子版本的证据都不算
         recs.setdefault(name, []).append((kind, line))
     problems: list[str] = []
@@ -1241,8 +1303,17 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
         got = recs.get(name) or []
         if any(k == "PASS" for k, _ in got):
             continue
-        if any(k == "SKIP" and "不涉及" in line for k, line in got):
-            continue          # when_scope 主动跳过 = 本条 issue 不涉及该步骤，允许
+        # 0.6.3/R08："不涉及" SKIP 按**当前实际改动文件**重算——当初跳过的步骤，
+        # 后来改动蔓延进了它的 when_scope 就必须补跑（声明 scope 互测的老口径已废）。
+        _ws = s.get("when_scope")
+        if _ws:
+            _involved = bool(changed) and any(path_matches(f, w)
+                                              for f in (changed or []) for w in _ws)
+            if not _involved and any(k == "SKIP" and "不涉及" in line
+                                     for k, line in got):
+                continue
+        elif any(k == "SKIP" and "不涉及" in line for k, line in got):
+            continue          # 无 when_scope 的历史遗留 SKIP，宽容放行
         if any(k == "FAIL" for k, _ in got):
             problems.append(f"{tier}/{name}：失败（FAIL @{head}）")
         elif any(k == "SKIP" for k, _ in got):
@@ -1258,8 +1329,60 @@ def tier_state(iss: "Issue", cfg: dict, tier: str, head: str, tree: str) -> tupl
     return ("ok" if not problems else "incomplete"), problems
 
 
-def compute_readiness(iss: "Issue", cfg: dict, head: str, tree: str):
+def assertion_coverage(iss: "Issue", cfg: dict, head: str, tree: str,
+                       cfgid: str = "") -> list[str]:
+    '''验收断言覆盖（0.6.3/F12，评审 R19）：merge 时每条可执行断言必须绑定一个
+    有当前树有效证据的门禁步骤（``@step:<层>.<步骤>``），或写成 MANUAL 回执。
+    旧实现 merge 只看 gate 层覆盖率，验收断言本身是不是真跑过没人管。
+    '''
+    problems: list[str] = []
+    for raw in iss.meta.get("verification") or []:
+        text = str(raw)
+        m = ASSERT_RE.match(text)
+        if not m:
+            problems.append(f"断言缺 A<编号>: 前缀 → {text[:60]}")
+            continue
+        body = m.group(2).strip()
+        if body.upper().startswith("MANUAL:"):
+            _by = re.search(r"by\s*=\s*([^\s]+)", body)
+            _how = re.search(r"how\s*=\s*(.+\S)", body)
+            if not _by or not _how:
+                problems.append(f"A{m.group(1)} MANUAL 回执 by=/how= 不完整 → {body[:60]}")
+            continue
+        mb = re.search(r"@step:\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_-]+)", body)
+        if not mb:
+            problems.append(f"A{m.group(1)} 可执行断言未绑 @step:<层>.<步骤> → {body[:60]}")
+            continue
+        tier, step = mb.group(1), mb.group(2)
+        tier_toml = tier.replace(".", "_")
+        names = {s.get("name") for s in tier_steps(cfg, tier_toml)}
+        if names and step not in names:
+            problems.append(f"A{m.group(1)} 绑定的步骤 {tier}.{step} 不在 workflow.toml 配置里")
+            continue
+        valid = False
+        for line in gate_evidence(iss, tier=tier_toml, sha=""):
+            em = EVIDENCE_RE.match(line)
+            if not em or em.group(2) != step:
+                continue
+            if em.group(3) != "PASS":
+                continue
+            if f"tree={tree}" not in line or "clean=yes" not in line:
+                continue
+            if cfgid and f"cfg={cfgid}" not in line:
+                continue
+            if " log=" not in line:
+                continue
+            valid = True
+            break
+        if not valid:
+            problems.append(f"A{m.group(1)} 绑定的 {tier}.{step} 在当前树上没有有效 PASS 证据")
+    return problems
+
+
+def compute_readiness(iss: "Issue", cfg: dict, head: str, tree: str,
+                  cfgid: str = "", changed: list[str] | None = None):
     """完成矩阵：**每一层的每个步骤**都要有「当前 HEAD + 当前树 + 干净」的 PASS。
+
 
     返回 (ok, missing[说明], waived[说明])。merge 与 gate 共用这一处判断。
     """
@@ -1269,7 +1392,7 @@ def compute_readiness(iss: "Issue", cfg: dict, head: str, tree: str):
     missing: list[str] = []
     waived: list[str] = []
     for tier in need:
-        state, problems = tier_state(iss, cfg, tier, head, tree)
+        state, problems = tier_state(iss, cfg, tier, head, tree, cfgid, changed)
         if state == "ok":
             continue
         if tier == "g2" and kind in visual_kinds and (iss.meta.get("visual_skipped_by") or "").strip():
@@ -1334,9 +1457,9 @@ def show_status(iss: "Issue", cfg: dict, wt: Path) -> int:
     kind = iss.meta.get("kind") or "unclassified"
     need = required_tiers(cfg, kind)
     print(f"{iss.id}  status={iss.meta.get('status')}  kind={kind}  HEAD=@{head} tree={tree}")
-    ok, missing, waived = compute_readiness(iss, cfg, head, tree)
+    ok, missing, waived = compute_readiness(iss, cfg, head, tree, cfgid=cfg_blob(wt), changed=changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main"))) if wt.exists() else [])
     for tier in need:
-        state, problems = tier_state(iss, cfg, tier, head, tree)
+        state, problems = tier_state(iss, cfg, tier, head, tree, cfg_blob(wt), changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main"))) if wt.exists() else [])
         steps = [s.get("name", "?") for s in tier_steps(cfg, tier)]
         mark = "OK  " if state == "ok" else "--  "
         print(f"  {mark}{tier:<5} 步骤={len(steps)}（{', '.join(steps)}）")
@@ -1384,7 +1507,7 @@ def cmd_gate(args, root, cfg):
         print(f"{iss.id} gate 未通过；issue 状态不变")
         return 1
     head, tree = short_sha(wt), tree_of(cfg, wt)
-    ok, missing, waived = compute_readiness(iss, gate_cfg, head, tree)
+    ok, missing, waived = compute_readiness(iss, gate_cfg, head, tree, cfgid=cfg_blob(wt), changed=changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main"))) if wt.exists() else [])
     for w in waived:
         print(f"[warn] {w}")
     if not ok:
@@ -1538,7 +1661,7 @@ def cmd_merge(args, root, cfg):
         _br0 = m.get("branch") or f"feat/{iss.id}"
         try:
             _h = branch_sha(_rp0, _br0)
-            _ok, _miss, _ = compute_readiness(iss, cfg, _h, tree_of(cfg, _rp0, _h))
+            _ok, _miss, _ = compute_readiness(iss, cfg, _h, tree_of(cfg, _rp0, _h), cfgid=cfg_blob(_rp0), changed=changed_files(_rp0, _br0, default_branch(cfg, m.get("repo", "main"))))
         except SystemExit:
             _ok, _miss = False, []
         tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
@@ -1549,15 +1672,88 @@ def cmd_merge(args, root, cfg):
     rp = repo_path(root, cfg, repo_key)
     base = default_branch(cfg, repo_key)
 
+    rel_issue = None
+    try:
+        rel_issue = iss.path.relative_to(rp).as_posix()
+    except ValueError:
+        pass
+
+    # base 在此冻结；期间主干被推进 = 候选结论作废。
+    # -- 合并候选树验证（0.6.2/F03 + 0.6.3/R18）：验证「合并后的组合」。
+    # 0.6.3 起候选树**无条件**建立：除跑 [gate.merge_check] 步骤外，还对比分支证据
+    # 所用配置与合并后配置的必需层步骤定义——主干演进改过步骤命令时（R18），
+    # 分支旧证据不能跟着进主干，必须先并主干重跑门禁。
+    merge_steps = ((cfg.get('gate') or {}).get('merge_check') or {}).get('steps') or []
+    base_sha = _git(rp, 'rev-parse', 'HEAD').stdout.strip()
+    cand = root / '.wf' / ('merge-check-' + iss.id + '-' + time.strftime('%Y%m%d-%H%M%S'))
+    r_add = subprocess.run(
+        ['git', '-C', str(rp), '-c', 'core.quotepath=false',
+         'worktree', 'add', '--detach', str(cand), base_sha],
+        capture_output=True, text=True)
+    if r_add.returncode != 0:
+        die('候选树 worktree 建立失败：' + r_add.stderr.strip()[:200])
+    try:
+        r_merge = _git(cand, 'merge', '--no-ff', branch, '-m', f'merge-check: {iss.id}')
+        if r_merge.returncode != 0:
+            conflicted = [c.strip().strip(chr(34)) for c in
+                          _git(cand, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
+                          if c.strip()]
+            if rel_issue and conflicted == [rel_issue]:
+                _resolve_ledger_conflict(cand, rel_issue, cand / rel_issue)
+            else:
+                die(f'{iss.id} 候选合并冲突（不是账本-only）：{conflicted[:5]}——合并前必须人工处理')
+        # R18：合并后配置 vs 分支证据配置——必需层步骤定义必须一致
+        _kind = iss.meta.get('kind') or 'unclassified'
+        _wt_path = Path(m.get('worktree') or '')
+        if _wt_path.is_dir() and (_wt_path / CFG_FILE).is_file():
+            _cfg_branch = load_cfg(_wt_path)
+            _cfg_cand = load_cfg(cand)
+            for _tier in required_tiers(_cfg_branch, _kind):
+                _sig_branch = _steps_signature(_cfg_branch, _tier)
+                _sig_cand = _steps_signature(_cfg_cand, _tier)
+                if _sig_branch != _sig_cand:
+                    die(f'{iss.id} 合并后的门禁配置变了（{_tier} 步骤定义与分支证据所用配置不一致）——'
+                        f'主干演进改过 workflow.toml，分支证据不能跟着进主干：'
+                        f'先把 {base} 合进 {branch} 重跑门禁，或回退主干配置改动。')
+        else:
+            print('[merge-check] worktree 已不存在，跳过合并后配置一致性对比')
+        # 候选配置身份（try 内计算——finally 会移除 worktree）
+        _cand_cfg = load_cfg(cand)
+        _cand_cfgid = cfg_blob(cand)
+        if merge_steps:
+            print(f'[merge-check] 候选树 {cand.name}（base @{base_sha[:8]} + {branch}）跑 {len(merge_steps)} 个步骤')
+            for st in merge_steps:
+                if run_step(root, cfg, cand, iss, st, tier='merge_check') == 'fail':
+                    die(f'{iss.id} 合并候选树验证失败（步骤 ' + str(st.get('name')) + '）——'
+                        f'两个单独合法的改动组合后不合法（外部评审 R10），先修组合问题再合并。')
+        else:
+            print('[merge-check] 未配置 [gate.merge_check] 步骤——候选组合语义未经验证（在 workflow.toml 配置后启用）')
+    finally:
+        subprocess.run(['git', '-C', str(rp), 'worktree', 'remove', '--force', str(cand)],
+                       capture_output=True, text=True)
+        subprocess.run(['git', '-C', str(rp), 'worktree', 'prune'], capture_output=True)
+    if _git(rp, 'rev-parse', 'HEAD').stdout.strip() != base_sha:
+        die(f'{iss.id} 合并检查期间主干被推进——候选结论作废，重新执行 wfk merge。')
+
     # ── 合并闸（2026-11-18）：按**分支 HEAD** 重算完成矩阵，不信状态字段 ──
     # 以前只查 engine 的 G2，于是「g1 在旧提交上通过 → 补提交 → 直接合并」无人拦（E-03）。
     head = branch_sha(rp, branch)
     tree = tree_of(cfg, rp, head)
-    ok, missing, waived = compute_readiness(iss, cfg, head, tree)
+    # 0.6.3/R08：merge 侧按 base...branch 的真实 diff 重算"不涉及"SKIP（工作树在 base 上，
+    # changed_files(wt, base) 在这里只会得到空集——必须显式 diff 分支）。
+    _changed = [l.strip() for l in _git(rp, "diff", "--name-only", f"{base}...{branch}").stdout.splitlines() if l.strip()]
+    ok, missing, waived = compute_readiness(iss, _cand_cfg, head, tree, cfgid=_cand_cfgid, changed=_changed)
     if not ok:
         die(f"{iss.id} 合并前复核不通过（分支 HEAD @{head} tree={tree}）：\n  - "
             + "\n  - ".join(missing)
             + f"\n  补齐：wfk gate {iss.id} <层>；看矩阵：wfk gate {iss.id} status")
+    # 0.6.3/F12（R19）：验收断言覆盖——每条可执行断言绑定当前树上有有效 PASS 的门禁步骤，
+    # MANUAL 回执必须 by=/how= 齐全。断言层覆盖率此前无人验证。
+    _acov = assertion_coverage(iss, _cand_cfg, head, tree, cfgid=_cand_cfgid)
+    if _acov:
+        die(f"{iss.id} 验收断言覆盖不通过：" + chr(10) + "  - "
+            + chr(10) + "  - ".join(_acov)
+            + chr(10) + "  可执行断言补 @step:<层>.<步骤> 绑定并跑 wfk gate，或改写 MANUAL: by= how= 回执")
     for w in waived:
         print(f"[warn] {w}")
 
@@ -1629,12 +1825,6 @@ def cmd_merge(args, root, cfg):
     if close_problems:
         die(f"{iss.id} 关闭检查未过（先补齐再合并）：\n  - " + "\n  - ".join(close_problems))
 
-    rel_issue = None
-    try:
-        rel_issue = iss.path.relative_to(rp).as_posix()
-    except ValueError:
-        pass
-
     # 1) 主仓只允许账本文件脏（start/gate 会写它）；别的脏东西一律拒绝。
     #    未跟踪文件（?? 开头的构建产物、build-delta/ 之类）不拦合并——它们不影响 merge 结果。
     st = _git(rp, "status", "--porcelain")
@@ -1677,44 +1867,6 @@ def cmd_merge(args, root, cfg):
     cur = _git(rp, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if cur != base:
         die(f"主仓当前在 {cur}，不是 {base}；切过去再合")
-
-    # -- 合并候选树验证（0.6.2，外部评审 R10/F03）：验证的是「合并后的组合」，
-    # 不是分支 HEAD——两个单独合法、组合非法的改动必须在这里被拦下。
-    # base 在此冻结；期间主干被推进 = 候选结论作废。
-    merge_steps = ((cfg.get('gate') or {}).get('merge_check') or {}).get('steps') or []
-    if merge_steps:
-        base_sha = _git(rp, 'rev-parse', 'HEAD').stdout.strip()
-        cand = root / '.wf' / ('merge-check-' + iss.id + '-' + time.strftime('%Y%m%d-%H%M%S'))
-        r_add = subprocess.run(
-            ['git', '-C', str(rp), '-c', 'core.quotepath=false',
-             'worktree', 'add', '--detach', str(cand), base_sha],
-            capture_output=True, text=True)
-        if r_add.returncode != 0:
-            die('候选树 worktree 建立失败：' + r_add.stderr.strip()[:200])
-        try:
-            r_merge = _git(cand, 'merge', '--no-ff', branch, '-m', f'merge-check: {iss.id}')
-            if r_merge.returncode != 0:
-                conflicted = [c.strip().strip(chr(34)) for c in
-                              _git(cand, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
-                              if c.strip()]
-                if rel_issue and conflicted == [rel_issue]:
-                    _resolve_ledger_conflict(cand, rel_issue, cand / rel_issue)
-                else:
-                    die(f'{iss.id} 候选合并冲突（不是账本-only）：{conflicted[:5]}——合并前必须人工处理')
-            print(f'[merge-check] 候选树 {cand.name}（base @{base_sha[:8]} + {branch}）跑 {len(merge_steps)} 个步骤')
-            for st in merge_steps:
-                if run_step(root, cfg, cand, iss, st, tier='merge_check') == 'fail':
-                    die(f'{iss.id} 合并候选树验证失败（步骤 ' + str(st.get('name')) + '）——'
-                        f'两个单独合法的改动组合后不合法（外部评审 R10），先修组合问题再合并。')
-        finally:
-            subprocess.run(['git', '-C', str(rp), 'worktree', 'remove', '--force', str(cand)],
-                           capture_output=True, text=True)
-            subprocess.run(['git', '-C', str(rp), 'worktree', 'prune'], capture_output=True)
-        if _git(rp, 'rev-parse', 'HEAD').stdout.strip() != base_sha:
-            die(f'{iss.id} 合并检查期间主干被推进——候选结论作废，重新执行 wfk merge。')
-    else:
-        print('[merge-check] 未配置 [gate.merge_check] 步骤——合并候选树未经验证',
-              '（在 workflow.toml 配置后启用）')
 
     res = _git(rp, "merge", "--no-ff", branch, "-m", f"merge: {iss.id} {m.get('title', '')}".strip())
     if res.returncode == 0:
@@ -1787,6 +1939,27 @@ def cmd_finish(args, root, cfg):
     # 或人工合并 + 用户签字（manual_merged_by）。没有回执的 finish --merged
     # 会给绕过合并闸的手工 git merge 盖章（F-12）。
     receipt = str(m.get("merge_receipt") or "")
+    # 0.6.3/F13 后半：回执**拓扑验证**——wfk@<sha> 必须是真的合并提交、
+    # 第二父提交是本 issue 的分支、且已在主干历史里。旧检查只认前缀，
+    # 回执里写死字符串照样盖章。
+    if receipt.startswith("wfk@"):
+        _rsha = receipt[4:].strip()
+        _rt = _git(_rp, 'cat-file', '-t', _rsha)
+        if _rt.returncode != 0 or _rt.stdout.strip() != 'commit':
+            print(f"{iss.id} 拒绝关闭：回执 {_rsha} 不是本仓库的提交")
+            return 1
+        _par = _git(_rp, 'rev-list', '--parents', '-n', '1', _rsha).stdout.split()
+        if len(_par) != 3:
+            print(f"{iss.id} 拒绝关闭：回执 {_rsha[:8]} 不是合并提交（单父提交）")
+            return 1
+        _anc = _git(_rp, 'merge-base', '--is-ancestor', _branch, _rsha)
+        if _anc.returncode != 0:
+            print(f"{iss.id} 拒绝关闭：回执 {_rsha[:8]} 的父提交不是 {_branch}——回执与分支对不上")
+            return 1
+        _inbase = _git(_rp, 'merge-base', '--is-ancestor', _rsha, _base)
+        if _inbase.returncode != 0:
+            print(f"{iss.id} 拒绝关闭：回执 {_rsha[:8]} 不在 {_base} 历史里（合并后被回滚？）")
+            return 1
     if not receipt.startswith("wfk@"):
         manual_by = str(m.get("manual_merged_by") or "").strip()
         if not (getattr(args, "manual_merge", False) and manual_by):

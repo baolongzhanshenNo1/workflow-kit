@@ -154,7 +154,7 @@ class Base(unittest.TestCase):
     def new_issue(self, title: str, kind: str = "hygiene", scope: str = "src/**") -> str:
         """新建一条 issue（不 start），返回 id——id 从账本文件名取，别解析 stdout。"""
         code, out = self.wfk("new", title, "--scope", scope, "--kind", kind,
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         self.assertEqual(code, 0, out)
         ids = [p.name.split("-", 2)[0] + "-" + p.name.split("-", 2)[1]
                for p in (self.root / "docs/issues").glob("*.md") if p.name.startswith("T-")]
@@ -162,7 +162,7 @@ class Base(unittest.TestCase):
 
     def new_started(self, kind="hygiene", scope="src/**") -> str:
         code, out = self.wfk("new", "用例", "--scope", scope, "--kind", kind,
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         self.assertEqual(code, 0, out)
         iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
         if kind == "engine":
@@ -368,10 +368,10 @@ class Base(unittest.TestCase):
     def test_blocked_by_blocks_start(self):
         """F-04：blocked_by 真的被读——依赖没完成不许开工。"""
         code, out = self.wfk("new", "前置", "--scope", "src/a/**", "--kind", "hygiene",
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         first = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
         code, out = self.wfk("new", "后继", "--scope", "src/b/**", "--kind", "hygiene",
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         second = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
         self.wfk("block", second, "--by", first, "--reason", "等前置")
         code, out = self.wfk("start", second, "--owner", "st")
@@ -380,7 +380,7 @@ class Base(unittest.TestCase):
 
     def test_drop_requires_reason(self):
         code, out = self.wfk("new", "要丢的", "--scope", "src/c/**", "--kind", "hygiene",
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
         code, out = self.wfk("drop", iid)
         self.assertNotEqual(code, 0)
@@ -391,7 +391,7 @@ class Base(unittest.TestCase):
     def test_scan_includes_proposed(self):
         """E-06：巡检必须提醒"有待批准的"。"""
         self.wfk("new", "待批准", "--scope", "src/d/**", "--kind", "hygiene",
-                 "--verify", "A1: {py} check.py")
+                 "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         code, out = self.wfk("scan", "--json")
         data = json.loads(out[out.index("{"):])
         self.assertTrue(data["awaiting_approval"], out)
@@ -408,7 +408,7 @@ class Base(unittest.TestCase):
     def test_review_note_threshold(self):
         """N-2：BLOCK 理由阈值与 help 文案一致（>=10 字）。"""
         code, out = self.wfk("new", "盲评", "--scope", "src/f/**", "--kind", "hygiene",
-                             "--verify", "A1: {py} check.py")
+                             "--verify", "A1: MANUAL: by=st how=人工核查 check.py 输出")
         iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
         code, out = self.wfk("review", iid, "--verdict", "BLOCK", "--by", "x", "--note", "太短")
         self.assertEqual(code, 2, out)
@@ -684,33 +684,57 @@ class Base(unittest.TestCase):
         self.assertEqual(self.issue_meta(iid).get("status"), "merged")
 
     def test_lock_atomic(self):
-        """0.6.0：锁独占创建；token 不匹配的释放不删别人的锁（F-07）；僵尸锁原子回收。"""
+        """0.6.3：锁换 OS 互斥原语（R02/R03）——同资源双持在原语层不可能；
+        释放可重获；持有者退出后锁自动释放（无僵尸、无心跳、无墓碑）。"""
         sys.path.insert(0, str(WFK.parent))
-        import time as _t
         import wfk  # noqa: PLC0415
 
         a = wfk.Lock(self.root, "res-x", "T-0001")
         a.acquire()
-        self.assertTrue(a.path.exists())
+        self.assertTrue(a.held)
+        # 同进程双持必须拒（R02：issue id 不表示锁所有权）
         b = wfk.Lock(self.root, "res-x", "T-0002")
         with self.assertRaises(SystemExit):
-            b.acquire()                                  # 被 T-0001 持有 → die
-        # A 的锁被外部回收、B 重建（token 不同）→ A 的释放不得删 B 的锁
-        a.path.unlink()
-        b2 = wfk.Lock(self.root, "res-x", "T-0002")
-        b2.acquire()
+            b.acquire()
+        self.assertFalse(b.held)
         a.release()
-        self.assertTrue(b2.path.exists(), "A 的释放把 B 的锁删了（F-07）")
-        b2.release()
-        self.assertFalse(b2.path.exists())
-        # 僵尸锁：心跳过期 → 新获取原子回收成功
-        b2.path.write_text(json.dumps({"resource": "res-x", "issue": "T-0009",
-                                       "pid": 1, "heartbeat_at": _t.time() - 9999,
-                                       "token": "old"}), encoding="utf-8")
-        c = wfk.Lock(self.root, "res-x", "T-0004")
+        self.assertFalse(a.held)
+        # 释放后重获；锁文件保留复用（活性由 OS 句柄保证，不靠文件存在性）
+        c = wfk.Lock(self.root, "res-x", "T-0003")
         c.acquire()
+        self.assertTrue(c.held)
         self.assertTrue(c.path.exists())
         c.release()
+        d = wfk.Lock(self.root, "res-x", "T-0004")
+        d.acquire()
+        d.release()
+        # 跨进程：子进程持有时父进程被拒；子进程退出后自动释放（kill -9 同理，
+        # 内核关句柄）——旧心跳/墓碑协议的整个竞态面从根上不存在
+        import subprocess as _sp
+        import sys as _sys
+        _child = "; ".join([
+            "import sys, time",
+            f"sys.path.insert(0, r'{WFK.parent}')",
+            "from pathlib import Path",
+            "from wfk import Lock",
+            f"l = Lock(Path(r'{self.root}'), 'res-y', 'T-9')",
+            "l.acquire()",
+            "print('HELD', flush=True)",
+            "time.sleep(8)",
+        ])
+        proc = _sp.Popen([_sys.executable, "-c", _child], stdout=_sp.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "HELD")
+            e = wfk.Lock(self.root, "res-y", "T-0005")
+            with self.assertRaises(SystemExit):
+                e.acquire()                      # 被别的进程持有 → die
+        finally:
+            proc.stdout.close()
+            proc.terminate()
+            proc.wait(timeout=10)
+        f = wfk.Lock(self.root, "res-y", "T-0006")
+        f.acquire()                                   # 持有者死亡 → 立即可获
+        f.release()
 
     def test_stats_hides_zero_cost(self):
         """0.6.0：cost_tokens 无写入方时显示"未记录"，不假报 0。"""
@@ -928,3 +952,176 @@ class Regression062(Base):
         self.assertNotIn('g2', wfk.required_tiers({}, 'measure'))
         self.assertEqual(wfk.required_tiers({'policy': {'required_tiers':
             {'engine': ['g0']}}}, 'engine'), ['g0', 'g1', 'g1.5'])
+
+
+
+class Regression063(Base):
+    """0.6.3：外部评审第二包反例转正式回归——锁族/scope 族/cfg 消费/断言绑定/回执拓扑。
+
+    对应修复：R02/R03（OS 锁）、R05（glob 保守交集）、R04（未映射兜底全量）、
+    R08（when_scope 按实际文件）、R12/R13/R18（cfg/log 消费 + 配置演进）、
+    R19（断言覆盖）、F13 后半（回执拓扑）、R07（独占发号）。
+    """
+
+    def test_lock_atomic(self):
+        # 基类版已覆盖 OS 锁全语义（同进程双持拒/释放重获/跨进程自动释放）
+        super().test_lock_atomic()
+
+    def test_scope_overlap_conservative(self):
+        """R05：src/a*.py × src/*b.py 都能命中 src/ab.py——旧见证法报"无重叠"放行。"""
+        sys.path.insert(0, str(WFK.parent))
+        import wfk  # noqa: PLC0415
+        self.assertIsNotNone(wfk.scope_overlap(['src/a*.py'], ['src/*b.py']))
+        self.assertIsNotNone(wfk.scope_overlap(['src/**'], ['SRC/a.py']))   # 大小写不敏感
+        self.assertIsNone(wfk.scope_overlap(['tests/**'], ['src/**']))     # 字面顶层可证明不相交
+        self.assertIsNone(wfk.scope_overlap(['src/x.py'], ['src/x/**']))    # 文件 vs 其下目录
+        # 批准阶段冲突提醒也必须吃到保守交集
+        self._write_cfg()
+        code, out = self.wfk("new", "甲", "--scope", "src/a*.py", "--kind", "hygiene",
+                             "--verify", "A1: MANUAL: by=st how=看输出")
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("new", "乙", "--scope", "src/*b.py", "--kind", "hygiene",
+                             "--verify", "A1: MANUAL: by=st how=看输出")
+        self.assertEqual(code, 0, out)
+        self.assertIn("[conflict]", out)
+
+    def test_when_scope_runs_on_actual_files(self):
+        """R08：声明 src/** + 条件 src/api/** + 实际改 src/api/new.py → 必须跑（旧法判"不涉及"）。"""
+        extra = (NL + '[[gate.g1.steps]]' + NL + 'name = "api-check"' + NL
+                 + 'cmd = "{py} check.py"' + NL + 'timeout = 60' + NL
+                 + 'when_scope = ["src/api/**"]' + NL)
+        self._write_cfg(extra=extra)
+        self.commit_all('cfg: 附加步骤入主干', cwd=self.root)
+        iid = self.new_started(scope="src/**")
+        wt = self.wt(iid)
+        (wt / "src/api").mkdir()
+        (wt / "src/api/new.py").write_text("# new" + NL, encoding="utf-8")
+        self.commit_all("改 api", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertIn("api-check", out)
+        meta = self.issue_meta(iid)
+        self.assertTrue(any("api-check" in e and "PASS" in e for e in meta.get("evidence", [])))
+
+    def test_skip_recompute_after_scope_creep(self):
+        """R08：当初合法"不涉及"SKIP，改动后来蔓延进 when_scope → SKIP 不再算数。"""
+        extra = (NL + '[[gate.g1.steps]]' + NL + 'name = "api-check"' + NL
+                 + 'cmd = "{py} check.py"' + NL + 'timeout = 60' + NL
+                 + 'when_scope = ["src/api/**"]' + NL)
+        self._write_cfg(extra=extra)
+        self.commit_all('cfg: 附加步骤入主干', cwd=self.root)
+        iid = self.new_started(scope="src/**")
+        wt = self.wt(iid)
+        (wt / "src/plain.py").write_text("# plain" + NL, encoding="utf-8")
+        self.commit_all("改无关文件", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertIn("不涉及", out)                       # 合理跳过
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 0, out)                     # SKIP 被接受
+        # 改动蔓延进 api 范围 → 同一条 SKIP 必须翻脸
+        (wt / "src/api").mkdir()
+        (wt / "src/api/new.py").write_text("# new" + NL, encoding="utf-8")
+        self.commit_all("蔓延进 api", cwd=wt)
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("api-check", out)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("gate", iid, "status", cwd=wt)
+        self.assertEqual(code, 0, out)
+
+    def test_unmapped_change_falls_back_to_default(self):
+        """R04：改动文件不在 tests.map 覆盖内 → 回退默认全量，不静默跑子集。"""
+        extra = (NL + '[tests]' + NL + 'default = "check.py"' + NL
+                 + '[[tests.map]]' + NL + 'scope = "src/a/**"' + NL
+                 + 'tests = ["check.py"]' + NL
+                 + '[[gate.g1.steps]]' + NL + 'name = "sel"' + NL
+                 + 'cmd = "{py} {tests}"' + NL + 'timeout = 60' + NL)
+        self._write_cfg(extra=extra)
+        self.commit_all('cfg: 附加步骤入主干', cwd=self.root)
+        iid = self.new_started(scope="src/**")
+        wt = self.wt(iid)
+        (wt / "src/a").mkdir()
+        (wt / "src/b").mkdir()
+        (wt / "src/a/one.py").write_text("# a" + NL, encoding="utf-8")
+        (wt / "src/b/two.py").write_text("# b" + NL, encoding="utf-8")
+        self.commit_all("a 命中映射 + b 未映射", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertIn("回退默认全量", out)
+        self.assertIn("src/b/two.py", out)
+
+    def test_r18_main_cfg_advance_blocks_merge(self):
+        """R18：主干演进改了步骤命令 → 分支旧证据不能跟着进主干，merge 拒绝。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.fill_branch_body(iid)
+        # 主干推进：g1 步骤命令改了
+        cfg = (self.root / "workflow.toml").read_text(encoding="utf-8")
+        (self.root / "workflow.toml").write_text(cfg.replace('cmd = "{py} check.py"',
+                                                             'cmd = "{py} check.py -q"'),
+                                                encoding="utf-8")
+        self.commit_all("主干：g1 命令演进")
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("门禁配置变了", out)
+
+    def test_assertion_coverage_binding(self):
+        """R19：可执行断言必须绑 @step 且当前树有 PASS；未绑/绑空 merge 硬拦。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.fill_branch_body(iid)
+        # 未绑定的可执行断言 → merge 拒
+        self.patch_meta(iid, verification='["A1: {py} check.py"]')
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 2, out)
+        self.assertIn("断言覆盖", out)
+        self.assertIn("@step", out)
+        # 绑定到有当前树 PASS 的步骤 → 放行
+        self.patch_meta(iid, verification='["A1: {py} check.py @step:g1.check"]')
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("finish", iid, "--merged", "--cleanup")
+        self.assertEqual(code, 0, out)
+
+    def test_receipt_topology(self):
+        """F13 后半：回执必须是真合并提交——死串/非合并提交/别的分支都拒。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.fill_branch_body(iid)
+        self.patch_meta(iid, verification='["A1: {py} check.py @step:g1.check"]')
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+        # 死字符串回执
+        self.patch_meta(iid, merge_receipt='"wfk@deadbeef"')
+        code, out = self.wfk("finish", iid, "--merged")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("不是本仓库的提交", out)
+        # 指向单亲提交（非合并提交）
+        tip = self.git("rev-parse", "HEAD^1")   # 单亲提交（合并前主干尖）
+        self.patch_meta(iid, merge_receipt=f'"wfk@{tip}"')
+        code, out = self.wfk("finish", iid, "--merged")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("不是合并提交", out)
+        # 真回执放行
+        msha = None
+        for line in self.git("log", "--merges", "-1", "--format=%H").splitlines():
+            msha = line.strip()
+        self.patch_meta(iid, merge_receipt=f'"wfk@{msha}"')
+        code, out = self.wfk("finish", iid, "--merged")
+        self.assertEqual(code, 0, out)
+
+    def test_exclusive_numbering_no_clobber(self):
+        """R07：同号文件已存在 → 发下一个号，绝不覆盖已有卡（旧 write_text 会静默吞卡）。"""
+        existing = self.root / "docs/issues" / "T-0001-占位.md"
+        existing.write_text("+++" + NL + 'id = "T-0001"' + NL + "+++" + NL + "既有内容",
+                            encoding="utf-8")
+        code, out = self.wfk("new", "后继", "--scope", "src/**", "--kind", "hygiene",
+                             "--verify", "A1: MANUAL: by=st how=看输出")
+        self.assertEqual(code, 0, out)
+        self.assertIn("T-0002", out)
+        self.assertIn("既有内容", existing.read_text(encoding="utf-8"))
