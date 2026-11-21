@@ -967,6 +967,32 @@ class Regression063(Base):
         # 基类版已覆盖 OS 锁全语义（同进程双持拒/释放重获/跨进程自动释放）
         super().test_lock_atomic()
 
+    def test_lock_payload_writable_by_adopted_child(self):
+        """EZI-0062 g2 实撞回归：wfk 持锁期间，gate 子进程（earlyz WordComLock 同 issue
+        过继语义）必须能重写负载文件——OS 区锁只放 mutex 文件，不锁负载。"""
+        sys.path.insert(0, str(WFK.parent))
+        import json
+        import wfk  # noqa: PLC0415
+
+        a = wfk.Lock(self.root, "res-eco", "T-0001")
+        a.acquire()
+        try:
+            child = ("import json, sys, time, pathlib; "
+                     "p = pathlib.Path(sys.argv[1]); "
+                     "cur = json.loads(p.read_text(encoding='utf-8')); "
+                     "assert cur.get('issue') == 'T-0001', cur; "
+                     "cur['heartbeat_at'] = time.time(); "
+                     "p.write_text(json.dumps(cur), encoding='utf-8'); "
+                     "print('CHILD-ADOPT-OK')")
+            r = subprocess.run([sys.executable, "-c", child, str(a.path)],
+                               capture_output=True, text=True)
+            self.assertIn("CHILD-ADOPT-OK", r.stdout, r.stderr[:400])
+            # 互斥不受影响：同资源第二个 wfk 实例仍被拒
+            with self.assertRaises(SystemExit):
+                wfk.Lock(self.root, "res-eco", "T-0002").acquire()
+        finally:
+            a.release()
+
     def test_scope_overlap_conservative(self):
         """R05：src/a*.py × src/*b.py 都能命中 src/ab.py——旧见证法报"无重叠"放行。"""
         sys.path.insert(0, str(WFK.parent))

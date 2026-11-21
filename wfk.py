@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -438,46 +439,96 @@ def lock_dir(root: Path) -> Path:
     return d
 
 
+def _pid_alive(pid: int) -> bool:
+    '''跨平台 PID 活性检查（0.6.3 锁负载判用，同 recover_inflight 的活性闸语义）。'''
+    if not pid or pid < 1:
+        return False
+    try:
+        if os.name == 'nt':
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, 0, int(pid))
+            if not h:
+                return False
+            ctypes.windll.kernel32.CloseHandle(h)
+            return True
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 class Lock:
-    '''串行资源锁（0.6.3：OS 级互斥原语）。
+    """串行资源锁（0.6.3：双层——OS 互斥 + 生态兼容负载协议）。
 
-    0.6.0-0.6.2 用「O_EXCL 创建 + token + 心跳 + 墓碑回收」——外部评审 R02/R03
-    复现了两类真竞争：① 同 issue 的第二个申请者把**活动锁**当残留回收（两把锁同时
-    held）；② 墓碑 rename 与并发重建交错，旧 owner 能删掉新 owner 的锁。读-改-写
-    协议修补到天荒地老也证不出互斥。0.6.3 直接换 OS 原语：
+    外部评审 R02/R03 的竞争（同 issue 双持、墓碑 rename 删新 owner 的锁）根在
+    token/心跳协议对 wfk 自身实例之间**证不出互斥**。0.6.3 第一版把负载文件整个换成
+    OS 字节区锁——单机互斥成立了，但 earlyz 侧脚本（visual_gate 等）的 WordComLock 是
+    **同 issue 过继**语义：作为 gate 步骤的子进程，它们重写同一负载文件表达
+    「接管不夺锁」；字节区锁把过继写全拒（EZI-0062 g2 梯次实撞：
+    visual_gate 过继写 [Errno 13] Permission denied，独立手跑全过）。
 
-    * Windows ``msvcrt.locking`` / POSIX ``fcntl.flock``——**获取即互斥**
-      （同进程两个句柄抢同一文件也会拒，R02 场景在原语层不可能）；
-    * 进程死亡（含 kill -9）内核关闭句柄**自动释放**——僵尸锁、心跳、墓碑、token
-      全部不再需要存在；
-    * 锁文件持久保留（下个持有者复用并覆写元数据）；活性由 OS 锁保证，
-      文件内容仅供 scan 展示。
-
-    争用语义：立即拒绝并提示记 blocked——单机单人流程里，等锁只会把两个
-    需要串行的梯次搅在一起。同 issue 二次获取同样拒绝（R02 的教训：issue id
-    不表示锁所有权）。
-    '''
+    正解是双层，各管各的：
+    * ``<res>.mutex`` —— OS 字节区锁（Windows ``msvcrt.locking`` / POSIX ``fcntl.flock``）：
+      wfk 实例之间**真互斥**（同进程双句柄也拒）。R02/R03 在原语层不可能；
+      进程死亡（含 kill -9）内核关句柄自动释放。
+    * ``<res>.lock`` —— 0.6.0 起的 token/心跳/墓碑负载协议**原样保留**：earlyz 脚本生态
+      依赖它（standalone 运行按心跳新鲜度拒让；wfk gate 子进程按同 issue 过继重写）。
+      wfk 持锁期间心跳线程照常喂它，standalone 脚本由此看得见「锁活着」。
+    """
 
     def __init__(self, root: Path, resource: str, issue: str):
-        self.path = lock_dir(root) / f'{resource}.lock'
+        self.path = lock_dir(root) / f"{resource}.lock"
+        self.mutex_path = lock_dir(root) / f"{resource}.mutex"
         self.resource, self.issue = resource, issue
+        self._stop = threading.Event()
         self.held = False
-        self._fh = None
+        self._acquired = 0.0
+        self.token = f"{os.getpid():x}{os.urandom(4).hex()}"
+        self._mutex_fh = None
 
-    def _meta(self) -> bytes:
-        import json as _j
-        return _j.dumps({
-            'resource': self.resource, 'issue': self.issue, 'pid': os.getpid(),
-            'host': os.environ.get('COMPUTERNAME') or os.environ.get('HOSTNAME') or 'local',
-            'acquired_at': time.strftime('%Y-%m-%d %H:%M:%S'),
-        }, ensure_ascii=False).encode('utf-8')
+    def _payload(self) -> dict:
+        return {
+            "resource": self.resource,
+            "issue": self.issue,
+            "pid": os.getpid(),
+            "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "local",
+            "token": self.token,
+            "acquired_at": self._acquired,
+            "heartbeat_at": time.time(),
+        }
+
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _reclaim(self, why: str) -> None:
+        """原子回收：rename 进唯一墓碑名抢独占删除权再删（直接 unlink 有 TOCTOU）。
+
+        wfk 实例之间的回收竞争已被 mutex 串行化；这里防的是与 standalone 脚本
+        （不持 mutex）交错的窗口。
+        """
+        print(f"[warn] 回收僵尸锁 {self.resource}（{why}）", file=sys.stderr)
+        tomb = self.path.with_name(self.path.name + f".dead-{os.urandom(4).hex()}")
+        try:
+            os.rename(self.path, tomb)
+        except OSError:
+            return
+        try:
+            tomb.unlink()
+        except OSError:
+            pass
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, 'a+b')
+        self.mutex_path.parent.mkdir(parents=True, exist_ok=True)
+        # 1) OS 互斥（wfk 实例之间——R02/R03 的根）
+        fh = open(self.mutex_path, "a+b")
         try:
             fh.seek(0)
-            if os.name == 'nt':
+            if os.name == "nt":
                 import msvcrt
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
             else:
@@ -485,42 +536,76 @@ class Lock:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
             fh.close()
-            held = {}
-            try:
-                held = json.loads(self.path.read_text(encoding='utf-8'))
-            except Exception:  # noqa: BLE001
-                pass
-            die(f"资源 '{self.resource}' 正被持有（issue={held.get('issue', '?')} "
+            held = self._read()
+            die(f"资源 '{self.resource}' 正被 wfk 持有（issue={held.get('issue', '?')} "
                 f"pid={held.get('pid', '?')}）——不要等，记 blocked 后换串行。{e}")
-        self._fh = fh
-        self.held = True
-        # 元数据只作展示：锁的活性由 OS 句柄保证，写失败不影响互斥
-        try:
-            fh.seek(0)
-            fh.truncate()
-            fh.write(b'L')
-            fh.write(self._meta())
-            fh.flush()
-        except OSError:
-            pass
-
-    def release(self) -> None:
-        if self._fh is not None:
+        self._mutex_fh = fh
+        # 2) 负载协议（earlyz 脚本生态同协议）
+        for _ in range(3):
             try:
-                self._fh.seek(0)
-                if os.name == 'nt':
+                self._acquired = time.time()
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as f:
+                    json.dump(self._payload(), f, ensure_ascii=False)
+                self.held = True
+                threading.Thread(target=self._beat, daemon=True).start()
+                return
+            except FileExistsError:
+                cur = self._read()
+                age = time.time() - float(cur.get("heartbeat_at") or 0)
+                held_other = (age < LOCK_TTL and cur.get("issue") != self.issue)
+                if held_other and _pid_alive(int(cur.get("pid") or 0)):
+                    self._release_mutex()
+                    die(
+                        f"资源 '{self.resource}' 被 {cur.get('issue', '?')} 持有 "
+                        f"（心跳 {int(age)}s 前，pid {cur.get('pid')}）。不要等，记 blocked。"
+                    )
+                # 僵尸锁（心跳超时/持有进程已死）或同 issue 残留：原子回收后重试。
+                # 同 issue 残留在这里是安全的——mutex 已证明没有另一个 wfk 实例活着。
+                why = (f"心跳 {int(age)}s 未更新" if age >= LOCK_TTL
+                       else "持有进程已死" if held_other else "同 issue 残留")
+                self._reclaim(why)
+                time.sleep(0.05)
+        self._release_mutex()
+        die(f"锁 {self.resource} 竞争失败（重试 3 次）——不要等，记 blocked。")
+
+    def _beat(self) -> None:
+        while not self._stop.wait(30):
+            try:
+                if self._read().get("token") != self.token:
+                    return    # 锁已被回收/易主，别把心跳写回别人的锁上
+                self.path.write_text(json.dumps(self._payload(), ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                return
+
+    def _release_mutex(self) -> None:
+        if self._mutex_fh is not None:
+            try:
+                self._mutex_fh.seek(0)
+                if os.name == "nt":
                     import msvcrt
-                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(self._mutex_fh.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(self._mutex_fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
             try:
-                self._fh.close()
+                self._mutex_fh.close()
             except OSError:
                 pass
-            self._fh = None
+            self._mutex_fh = None
+
+    def release(self) -> None:
+        self._stop.set()
+        if self.held:
+            if self._read().get("token") == self.token:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+            # token 不匹配 = 锁已被别人回收重建；删掉会误伤新持有者（F-07 场景），不删
+        self._release_mutex()
         self.held = False
 
 
