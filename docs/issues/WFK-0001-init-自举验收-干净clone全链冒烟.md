@@ -1,7 +1,7 @@
 +++
 id = "WFK-0001"
 title = "init-自举验收-干净clone全链冒烟"
-status = "in_progress"
+status = "in_review"
 kind = "process"
 repo = "main"
 branch = "feat/WFK-0001"
@@ -9,8 +9,8 @@ worktree = "E:\\Tools\\_wt\\main-WFK-0001"
 write_scope = ["scripts/**"]
 blocked_by = []
 budget_tokens = 40000
-cost_tokens = 0
-cost_wall_min = 2
+cost_tokens = 65000
+cost_wall_min = 8
 rework = 0
 moves_metric = ""
 expected_delta = ""
@@ -24,7 +24,7 @@ owner = "leader"
 created = "2026-11-22"
 updated = "2026-11-22"
 verification = ["A1: MANUAL: by=Leader how=把 workflow-kit clone 到新目录后 wfk init+new+approve+start+gate g0 全链复跑零改动通过"]
-evidence = ["G:g0:compileall PASS 0s clean=yes @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-compileall-20261122-100653-416.log", "G:g1:pytest FAIL 0s @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-pytest-20261122-100654-17232.log"]
+evidence = ["G:g0:compileall PASS 0s clean=yes @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-compileall-20261122-100653-416.log", "G:g1:pytest FAIL 0s @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-pytest-20261122-100654-17232.log", "G:g0:compileall PASS 0s clean=yes @207146d tree=083f925 cfg=d50adf3 wfk=0.6.3 log=.wf/gate/WFK-0001-compileall-20261122-100732-5672.log", "G:g1:unittest PASS 324s clean=yes @207146d tree=083f925 cfg=d50adf3 wfk=0.6.3 log=.wf/gate/WFK-0001-unittest-20261122-101258-22332.log"]
 +++
 ## 背景
 
