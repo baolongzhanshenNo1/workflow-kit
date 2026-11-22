@@ -2365,9 +2365,21 @@ def main(argv=None):
     p.add_argument("--cleanup", action="store_true", help="移除 worktree")
     p.set_defaults(fn=cmd_finish)
 
+    # Phase 2（0.7.0）：第二实例脚手架——机械件全在 wfk_init.py，本文件只接线。
+    p = sub.add_parser("init", help="把当前 git 仓铺成 wfk 实例（workflow.toml+账本+AGENTS+LOCKS）")
+    p.add_argument("--force", action="store_true", help="已有 workflow.toml 时仍重铺（只重写 cfg，账本不动）")
+    p.add_argument("--prefix", help="覆盖自动推导的 id 前缀（如 WFK）")
+    p.add_argument("--branch", help="覆盖自动侦测的默认分支")
+    p.set_defaults(fn=lambda *a, **k: 0)
+
     args = ap.parse_args(argv)
     if args.cmd == "selftest":          # 自测不需要项目配置
         return cmd_selftest(args)
+    if args.cmd == "init":              # init 就是建实例：不需要 find_root/load_cfg
+        from wfk_init import scaffold
+        return scaffold(Path.cwd(), force=args.force,
+                        branch=getattr(args, "branch", None),
+                        prefix=getattr(args, "prefix", None))
     root = Path(args.root).resolve() if args.root else find_root(Path.cwd())
     cfg = load_cfg(root)
     if args.cmd == "recover":

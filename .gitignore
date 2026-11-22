@@ -7,3 +7,7 @@ __pycache__/
 board/
 situation-room/
 node_modules/
+
+__pycache__/
+*.pyc
+.wf/

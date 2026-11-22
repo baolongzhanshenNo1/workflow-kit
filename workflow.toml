@@ -1,0 +1,42 @@
+# workflow-kit —— wfk 实例档案（`wfk init` 生成，之后只放"项目差异"）
+# 协议：docs/issues/README.md　串行资源：docs/LOCKS.md　工人红线：AGENTS.md
+
+project = "workflow-kit"
+id_prefix = "WFK"
+issue_dir = "docs/issues"
+
+[repos]
+main = { path = ".", default_branch = "main" }
+
+[worktree]
+root = "E:/Tools/_wt"
+
+# 按改动路径选测试：没命中就回退 default 全量（strict_map 默认开——
+# 部分映射不可靠时宁可全量，别拿子集当覆盖）。
+[tests]
+default = "tests"
+
+# kit 真身映射：工具任何改动 → 全部自测（工具是状态机，无子集可言）。
+[[tests.map]]
+scope = "wfk.py"
+tests = ["tests/**"]
+
+[[tests.map]]
+scope = "wfk_init.py"
+tests = ["tests/**"]
+
+# 门禁 G0：语法层（几分钟内必须有结论）。
+[[gate.g0.steps]]
+name = "compileall"
+cmd = "{py} -m compileall -q wfk.py wfk_init.py tests"
+timeout = 120
+
+# 门禁 G1：行为层（占位符自动替换成按改动路径选出的测试）。
+[[gate.g1.steps]]
+name = "pytest"
+cmd = "{py} -m pytest -q {tests}"
+timeout = 900
+
+# 完成矩阵：每层都要有「当前 HEAD + 干净树」的 PASS 证据才算 ready。
+[policy]
+required_tiers = { default = ["g0", "g1"] }
