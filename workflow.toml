@@ -31,10 +31,12 @@ name = "compileall"
 cmd = "{py} -m compileall -q wfk.py wfk_init.py tests"
 timeout = 120
 
-# 门禁 G1：行为层（占位符自动替换成按改动路径选出的测试）。
+# 门禁 G1：行为层。kit 无自有 venv（{py} 兜底到任意 python），自测套件是
+# unittest（selftest 同款）——pytest 依赖在这台机不可用，改 discover 全量
+# （工具是状态机，无子集可言；WFK-0001 验收时实测 pytest 缺模块）。
 [[gate.g1.steps]]
-name = "pytest"
-cmd = "{py} -m pytest -q {tests}"
+name = "unittest"
+cmd = "{py} -m unittest discover -s tests -p test_*.py"
 timeout = 900
 
 # 完成矩阵：每层都要有「当前 HEAD + 干净树」的 PASS 证据才算 ready。
