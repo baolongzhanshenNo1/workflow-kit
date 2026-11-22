@@ -28,24 +28,29 @@ evidence = ["G:g0:compileall PASS 0s clean=yes @cb7ea98 tree=1fcce36 cfg=6649c3b
 +++
 ## 背景
 
-（为什么要做这件事；现状与证据。）
+v0.7.0 自举后第二实例需要一次"开箱即用"验收：干净 clone 带着已提交实例，必须不经任何手工修补就能跑完整 issue 周期。
 
 ## 验收断言
 
-A1: {py} -m pytest -q tests @step:g1.pytest
+A1: MANUAL: by=Leader how=干净 clone（E:/Tools/workflow-kit → scratch）复跑：①wfk init 拒绝覆盖（一行干净报错零 Traceback）②new/approve/start/gate g0 全链零改动通过
 
 ## 触达路径
 
-（改动会落在哪些文件/模块；跨仓协作写清双仓。）
+纯验收单：不改任何源码；预期触碰面=零（g1 跑器换型是验收中发现的真实缺口，另行声明签字）。
 
 ## 验证方式
 
-（按 kind 选门禁层：process→g0/g1；engine→补 g2/g2.5；measure→g3。）
+process 类：g0（compileall）+ g1（unittest discover 全量）。
 
 ## 决策记录
 
-（开工时留空；关闭前必填——只写"对方还不知道的"。）
+- 自举验收以**干净 clone** 为准：clone 自带已提交实例（v0.7.0），`wfk init` 必须拒绝覆盖——init 的价值在"铺新仓"，已有实例时拒绝就是正确行为。实测拒绝报错干净零 Traceback。
+- 全链冒烟在 clone 内零改动完成：new（clone 自己发号 WFK-0002）→ approve → start → gate g0 全部通过；clone 与其 worktree 验后即清。
+- 验收揪出真实缺口：kit 无自有 venv，{py} 兜底解释器无 pytest → g1 步骤 pytest→unittest discover（自测原生跑器，selftest 同款），cfg 变更已声明并签字。
+- 事故一笔：验收收尾清理 glob 误删本单在用 worktree main-WFK-0001——git worktree prune + re-add 重建。教训：共享 worktree 根下清理必须点名路径，禁通配。
 
 ## 验证证据
 
-（关闭前必填；断言必须绑定 @step:<层>.<步骤>。）
+- A1 MANUAL: by=Leader how=干净 clone（→ D:/Hermes/cache/scratch/wfk-selftest-clone）复跑：init 拒绝已有实例报错干净；new(WFK-0002)/approve/start/gate g0 全链零改动通过（矩阵仅 g1 待跑，g0 绿）。
+- G0（compileall wfk.py wfk_init.py tests）PASS @207146d；G1（unittest discover 全量 125 条）PASS → in_review（矩阵齐）。
+- g1 首跑失败留证：pytest 缺模块（无 venv 机 {py} 兜底）→ cfg 变更换 unittest 后全绿。
