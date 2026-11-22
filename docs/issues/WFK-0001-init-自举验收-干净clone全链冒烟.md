@@ -1,30 +1,30 @@
 +++
 id = "WFK-0001"
 title = "init-自举验收-干净clone全链冒烟"
-status = "proposed"
+status = "in_progress"
 kind = "process"
 repo = "main"
-branch = ""
-worktree = ""
+branch = "feat/WFK-0001"
+worktree = "E:\\Tools\\_wt\\main-WFK-0001"
 write_scope = ["scripts/**"]
 blocked_by = []
 budget_tokens = 40000
 cost_tokens = 0
-cost_wall_min = 0
+cost_wall_min = 2
 rework = 0
 moves_metric = ""
 expected_delta = ""
 visual_skipped_by = ""
-gate_config_change = ""
-gate_config_approved_by = ""
+gate_config_change = "g1 步骤 pytest→unittest discover（kit 无 venv/无 pytest，unittest 是自测原生跑器）"
+gate_config_approved_by = "用户（代合授权 2026-11-15 + 对话指令 2026-11-22「继续下一步」：g1 跑器换型放行）"
 allow_test_changes = ""
 test_change_reason = ""
 review = ""
-owner = ""
+owner = "leader"
 created = "2026-11-22"
 updated = "2026-11-22"
 verification = ["A1: MANUAL: by=Leader how=把 workflow-kit clone 到新目录后 wfk init+new+approve+start+gate g0 全链复跑零改动通过"]
-evidence = []
+evidence = ["G:g0:compileall PASS 0s clean=yes @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-compileall-20261122-100653-416.log", "G:g1:pytest FAIL 0s @cb7ea98 tree=1fcce36 cfg=6649c3b wfk=0.6.3 log=.wf/gate/WFK-0001-pytest-20261122-100654-17232.log"]
 +++
 ## 背景
 
