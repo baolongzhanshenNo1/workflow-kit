@@ -49,3 +49,14 @@ A1: {py} -m pytest -q tests @step:g1.pytest
 ## 验证证据
 
 （关闭前必填；断言必须绑定 @step:<层>.<步骤>。）
+
+## 决策记录
+
+- 自举验收以**干净 clone** 为准：clone 自带已提交实例（v0.7.0），`wfk init` 必须拒绝覆盖（一行干净报错，零 Traceback）——init 的价值在"铺新仓"，已有实例时拒绝就是正确行为。
+- 全链冒烟在 clone 内零改动完成：new（clone 自己发号 WFK-0002）→ approve → start → gate g0 全部通过；clone 与其 worktree 验后即清。
+- 事故一笔：验收收尾的清理 glob `rm -rf 'E:/Tools/_wt/main-'*` 误删了本单在用 worktree main-WFK-0001——已 `git worktree prune` + `git worktree add ... feat/WFK-0001` 重建 @3ba157e。教训：共享 worktree 根目录下的清理必须点名路径，禁通配。
+
+## 验证证据
+
+- A1 MANUAL: by=Leader how=干净 clone（E:/Tools/workflow-kit → D:/Hermes/cache/scratch/wfk-selftest-clone）复跑：①init 拒绝已有实例报错干净；②new/approve/start/gate g0 全链零改动通过（矩阵仅 g1 待跑，g0 绿）。
+- 附加发现：clone 内 `wfk new` 正常发号（WFK-0002），worktree 建在配置指定的 E:/Tools/_wt，与母实例隔离零串扰。
