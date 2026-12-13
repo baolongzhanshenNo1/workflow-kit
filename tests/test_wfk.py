@@ -657,6 +657,38 @@ class Base(unittest.TestCase):
         code, out = self.wfk("merge", iid)
         self.assertEqual(code, 0, out)
 
+    def test_merge_promotes_in_progress_when_matrix_ready(self):
+        """0.7.4（EZI-0084 实撞）：矩阵齐、只差状态推进时，merge 自己推到 in_review。
+
+        触发形态：用户刚签 visual_skipped_by（签字是账本改动，不产生新门禁层），
+        或签字的动作发生在最后一层门禁之后 → readiness 已齐但 status 仍是 in_progress。
+        旧行为要求人为了翻状态白跑一层门禁。
+        """
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+        self.fill_branch_body(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)          # 证据刷新到新 HEAD
+        self.patch_meta(iid, status='"in_progress"')  # 模拟"签了字但状态还没推进"
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+        self.assertIn("→ in_review", out)
+        self.assertIn(self.issue_meta(iid).get("status"), ("in_review", "merged"))
+
+    def test_merge_wrong_status_reports_matrix_not_traceback(self):
+        """0.7.3 真 bug（EZI-0084 实撞）：缺层时 merge 崩 TypeError 而不是报缺哪层。
+
+        旧代码把分支名当 base 传成三个参数（签名是 changed_files(wt, base)），
+        本该打印的「完成矩阵还缺：g1…」被 traceback 顶掉。
+        """
+        iid = self.new_started()
+        code, out = self.wfk("merge", iid)            # 未跑门禁，状态 in_progress
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("Traceback", out, out)
+        self.assertIn("不能合并", out)
+        self.assertIn("g1", out)
+
     def test_merge_receipt_from_wfk_merge(self):
         """0.6.0：wfk merge 写回执（wfk@<合并提交>）；finish --merged 凭回执放行。"""
         iid = self.new_started()

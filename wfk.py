@@ -25,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-__version__ = "0.7.3"
+__version__ = "0.7.4"
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
@@ -1935,17 +1935,32 @@ def cmd_merge(args, root, cfg):
     iss = load_issue_by_id(root, cfg, args.id)
     m = iss.meta
     if m.get("status") != "in_review":
-        # 顺手把缺哪层打出来：只报"状态不对"会让人以为跑一次 gate 就行
+        # 顺手把缺哪层打出来：只报"状态不对"会让人以为跑一次 gate 就行。
+        # 0.7.4（EZI-0084 实撞）：这里曾把分支名当 base 传成三个参数，签名是
+        # changed_files(wt, base) → TypeError 崩栈，本该给的"还缺哪层"全丢。
         _rp0 = repo_path(root, cfg, m.get("repo", "main"))
         _br0 = m.get("branch") or f"feat/{iss.id}"
+        _ok, _miss, _waived = False, [], []
         try:
             _h = branch_sha(_rp0, _br0)
-            _ok, _miss, _ = compute_readiness(iss, cfg, _h, tree_of(cfg, _rp0, _h), cfgid=cfg_blob(_rp0), changed=changed_files(_rp0, _br0, default_branch(cfg, m.get("repo", "main"))))
+            _ok, _miss, _waived = compute_readiness(
+                iss, cfg, _h, tree_of(cfg, _rp0, _h), cfgid=cfg_blob(_rp0),
+                changed=changed_files(_rp0, default_branch(cfg, m.get("repo", "main"))),
+            )
         except SystemExit:
-            _ok, _miss = False, []
-        tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
-        die(f"{iss.id} 状态是 {m.get('status')}，不能合并（应在 in_review）。{tip}"
-            f"\n  看矩阵：wfk gate {iss.id} status")
+            _ok, _miss, _waived = False, [], []
+        if _ok and m.get("status") == "in_progress":
+            # 0.7.4：矩阵齐、只差状态推进时不再逼人白跑一层门禁。
+            # 典型触发：用户刚签 visual_skipped_by（签字是账本改动，不产生新门禁层），
+            # 或签字前最后一层跑完导致 readiness 当时不齐。矩阵是**当刻重算**的，
+            # 不信旧状态字段——与 merge 本来就要重算矩阵的口径一致。
+            m["status"] = "in_review"
+            iss.save(meta=m)
+            print(f"{iss.id} → in_review（合并前重算矩阵齐：{' / '.join(required_tiers(cfg, m.get('kind') or 'unclassified'))}）")
+        else:
+            tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
+            die(f"{iss.id} 状态是 {m.get('status')}，不能合并（应在 in_review）。{tip}"
+                f"\n  看矩阵：wfk gate {iss.id} status")
     branch = m.get("branch") or f"feat/{iss.id}"
     repo_key = m.get("repo", "main")
     rp = repo_path(root, cfg, repo_key)
