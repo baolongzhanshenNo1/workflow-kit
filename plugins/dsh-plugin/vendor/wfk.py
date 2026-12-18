@@ -3051,10 +3051,13 @@ def cmd_audit(args, root, cfg):
             for p in validate_close(i):
                 problems.append((i.id, lvl, "关闭检查：" + p))
         if st == "merged":
+            receipt = str(m.get("merge_receipt") or "").startswith("wfk@")
+            manual = str(m.get("manual_merged_by") or "").strip()
             if not str(m.get("merged_sha") or "").strip():
-                problems.append((i.id, "error", "merged 但没有 merged_sha"))
-            if not (str(m.get("merge_receipt") or "").startswith("wfk@")
-                    or str(m.get("manual_merged_by") or "").strip()):
+                # 0.7.0 前的老账本没有 merged_sha（也不会留回执）：历史不追溯，只告警；
+                # 走过新流程（有回执或人工合并记录）却缺 merged_sha 才是真断链。
+                problems.append((i.id, "error" if (receipt or manual) else "warn", "merged 但没有 merged_sha"))
+            if not (receipt or manual):
                 problems.append((i.id, "warn", "merged 但既无 wfk merge 回执也无 manual_merged_by"))
         for e in (m.get("evidence") or []):
             s = str(e)

@@ -1766,3 +1766,21 @@ class Regression063(Base):
             self.assertIn("out/", gi)
             if prof == "video":
                 self.assertIn(".hyperframes/", gi)
+
+    def test_audit_legacy_merged_sha_missing_is_warn_only(self):
+        """1.0.0：0.7.0 前的老账本 merged 缺 merged_sha（无回执）只 warn；有回执却缺 sha 才 error。"""
+        d = self.root / "docs/issues"
+        (d / "T-0009-旧账.md").write_text(
+            '+++\nid = "T-0009"\ntitle = "旧账"\nkind = "engine"\nstatus = "merged"\n+++\n'
+            "## 决策记录\n\n历史卡没有这个字段。\n\n## 验证证据\n\n历史卡。\n", encoding="utf-8")
+        (d / "T-0010-断链.md").write_text(
+            '+++\nid = "T-0010"\ntitle = "断链"\nkind = "engine"\nstatus = "merged"\n'
+            'merge_receipt = "wfk@abc"\n+++\n'
+            "## 决策记录\n\n走过新流程但缺 merged_sha。\n\n## 验证证据\n\n回执在。\n", encoding="utf-8")
+        code, out = self.wfk("audit", "--json")
+        self.assertEqual(code, 1, out)
+        data = json.loads(out)
+        err = [e["id"] for e in data["errors"]]
+        self.assertNotIn("T-0009", err)
+        self.assertIn("T-0010", err)
+        self.assertTrue(any(w["id"] == "T-0009" and "merged_sha" in w["msg"] for w in data["warnings"]))
