@@ -3288,7 +3288,7 @@ tr:hover td{background:rgba(47,212,196,.035)}
 .empty{padding:10px 14px;color:var(--dim);font-size:12px}
 .tab .cnt{color:var(--dim);font-size:11px;margin-left:6px}
 .kpi .v.teal{color:var(--teal)} .kpi .v.red{color:var(--red)} .kpi .v.amber{color:var(--amber)}
-.legend{display:flex;gap:14px;align-items:center;font-size:11px;color:var(--dim);font-family:"Cascadia Mono",Consolas,monospace}
+.legend{display:flex;gap:14px;align-items:center;font-size:12px;color:var(--mute);font-family:"Cascadia Mono",Consolas,monospace}
 footer{padding:14px 24px;color:var(--dim);border-top:1px solid var(--line);font-size:11px;font-family:"Cascadia Mono",Consolas,monospace;display:flex;gap:24px;flex-wrap:wrap}
 </style>
 </head>
@@ -3312,7 +3312,7 @@ const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&
 function tabRender(){
   const el = document.getElementById('tabs');
   el.innerHTML = D.projects.map((p,i)=>`<button class="tab ${i===cur?'on':''}" data-i="${i}">${esc(p.label)}<span class="cnt">${p.counts.total}</span></button>`).join('');
-  el.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{cur=+b.dataset.i; render();});
+  el.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{cur=+b.dataset.i; tabRender(); render();});
 }
 function chips(row){
   return row.tiers_need.map(t=>`<span class="chip ${row.tiers_pass.includes(t)?'ok':''}">${esc(t)}</span>`).join('');
