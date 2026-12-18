@@ -115,3 +115,15 @@ G:g1:render PASS 42s clean=yes @a22174d tree=dda5c2e cfg=6e257d8 wfk=1.0.0
   g2 真机试玩 45 帧 960×540 录像，motion=2.39（静止假画面会被判 FAIL）。
 
 两张卡都走完了 `new → approve → start → gate ×3 → review → note ×2 → merge → finish --cleanup`。
+
+### 红侧也验过（门禁会咬人）
+
+| 卡 | 注入的缺陷 | 门禁反应 |
+|---|---|---|
+| `VD-0002`（video-demo） | 标题字体换非内置族 `Cascadia Mono`（无 `@font-face`） | g0 hf-check FAIL：rc=1 / lint_errors=1 / verdict ok=false；改回后全绿 |
+| `GD-0002`（game-demo） | ① `logic.gd` 注入语法错误 ② 语法修好但 `score += 1` → `+= 0` | ① g0 FAIL errors=3（Godot 进程 rc 仍 0）② g1 FAIL passed=2 failed=3；修复后全绿 |
+
+### 已知边界：Video 的 craft 提示不是硬闸
+
+HyperFrames `check` 把 craft 类问题（`text_below_floor` 字号 < 28px、`first_frame_empty` 首帧空）记为 **warning**：`report.ok` 仍为 true、进程 rc 仍为 0。
+用 20px 标题实测：craft warn=2 但 `check` PASS——所以视频域真正的硬闸是 **lint + runtime + layout**；字号下限/首帧这类口味问题靠 g2 抽帧 + 人审（或另写一步解析 `.hyperframes/artifacts/checks/*.json` 把特定 craft code 升级成一票否决）。

@@ -28,6 +28,7 @@ AI agent 写码有三个老病。人在场时靠眼睛兜底，人不在场就�
 - **视频（HyperFrames）**：g0 合同检查（官方 check + 静态 lint）→ g1 渲染 MP4 + ffprobe/ffmpeg 断言（时长/分辨率/fps/黑场/亮度）→ g2 抽帧审计（非黑帧/非纯色，落 PNG）；
 - **游戏（Godot 4）**：g0 headless 工程加载 + 输出错误扫描（Godot 退出码不可信）→ g1 headless 逻辑测试 → g2 真机（窗口）试玩录像 + 画面运动/亮度断言；
 - 两张卡都走完 `new → approve → start → gate×3 → review → note → merge → finish`；`wfk board` 把 EarlyZ、工具仓与两个 demo 画进同一张看板。
+- **红侧也验过**：VD-0002 把字体换成非内置族 → g0 判红；GD-0002 注入语法错（Godot 退出码仍 0）与逻辑回归（score 不加）→ g0/g1 分别判红；修复后全绿。门禁不是只会绿。
 
 ## 设计约束
 
