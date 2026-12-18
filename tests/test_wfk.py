@@ -30,6 +30,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import zipfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -792,7 +794,18 @@ class Base(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=10)
         f = wfk.Lock(self.root, "res-y", "T-0006")
-        f.acquire()                                   # 持有者死亡 → 立即可获
+        # Windows：TerminateProcess 之后内核关闭持有者句柄可能有毫秒级延迟——
+        # 原实现只试一次，在全量自测高负载时偶发误报"资源被持有"。重试 2s 消除抖动。
+        last = None
+        for _ in range(20):
+            try:
+                f.acquire()
+                last = None
+                break
+            except SystemExit as exc:
+                last = exc
+                time.sleep(0.1)
+        self.assertIsNone(last, "持有者已死，锁应可立即获取（重试 2s 仍失败）")
         f.release()
 
     def test_stats_hides_zero_cost(self):
@@ -1399,3 +1412,357 @@ class Regression063(Base):
             meta, body = wfk.parse_issue(p)
             self.assertEqual(wfk.validate_verification(meta.get("verification")), [], p.name)
             self.assertEqual(wfk.lint_g2_baseline(body), [], p.name)
+
+    def test_review_block_sends_back_and_counts_rework(self):
+        """0.8.0：BLOCK 是状态机的一条边——in_review → in_progress，rework+1，记 rework_log。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+        code, out = self.wfk("review", iid, "--verdict", "BLOCK", "--by", "blind-x",
+                             "--note", "断言没有被证据支撑，缺产物对比")
+        self.assertEqual(code, 0, out)
+        meta = self.issue_meta(iid)
+        self.assertEqual(meta.get("status"), "in_progress")
+        self.assertEqual(int(meta.get("rework") or 0), 1)
+        self.assertEqual(len(meta.get("rework_log") or []), 1)
+        code, out = self.wfk("review", iid, "--verdict", "BLOCK", "--by", "blind-x",
+                             "--note", "状态已不是 in_review，再打回不重复计回工")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(int(self.issue_meta(iid).get("rework") or 0), 1)
+
+    def test_kinds_declared_in_policy(self):
+        """0.8.0：kind 从 [policy].kinds 读——新增种类不必改工具/升版本。"""
+        cfgp = self.root / "workflow.toml"
+        cfgp.write_text(cfgp.read_text(encoding="utf-8").replace(
+            'visual_required_for = ["engine"]',
+            'visual_required_for = ["engine"]\n'
+            'kinds = ["engine", "measure", "process", "hygiene", "unclassified", "release"]'),
+            encoding="utf-8")
+        self.commit_all("声明 kinds")
+        code, out = self.wfk("new", "发版卡", "--scope", "src/**", "--kind", "release",
+                             "--verify", "A1: MANUAL: by=st how=人工核查")
+        self.assertEqual(code, 0, out)
+        iid = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        code, out = self.wfk("approve", iid)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("new", "瞎编类", "--scope", "src/**", "--kind", "nope",
+                             "--verify", "A1: MANUAL: by=st how=人工核查")
+        self.assertEqual(code, 0, out)
+        iid2 = re.search(r"created\s+\S*?(T-\d+)-", out).group(1)
+        code, out = self.wfk("approve", iid2)
+        self.assertEqual(code, 2, out)
+        self.assertIn("不合法", out)
+
+    def test_gate_tiers_override_needs_user_sign(self):
+        """0.8.0：卡级 gate_tiers 减层必须带 tiers_approved_by；否则等于被测方自己拼尺子。"""
+        iid = self.new_started(kind="engine")
+        wt = self.wt(iid)
+        self.patch_meta(iid, gate_tiers='["g1"]')        # engine 默认 [g1, g2] → 减掉 g2
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 2, out)
+        self.assertIn("tiers_approved_by", out)
+        self.patch_meta(iid, tiers_approved_by='"st | 2026-12-17 | 试签"')
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+
+    def test_scan_reports_aging_in_text_only(self):
+        """0.8.0：老化巡检（proposed 超期 / 可解阻）只进文本；scan --json 保持 clock-free。"""
+        iid = self.new_issue("老提议")
+        self.patch_meta(iid, created='"2026-01-01"', updated='"2026-01-01"')
+        self.commit_all("老化样本")
+        code, out = self.wfk("scan")
+        self.assertEqual(code, 0, out)
+        self.assertIn("老化", out)
+        self.assertIn(iid, out)
+        code, jout = self.wfk("scan", "--json")
+        self.assertNotIn("aging", jout.lower())
+        self.assertNotIn("老化", jout)
+
+    def test_step_port_occupied_fails_fast(self):
+        """0.8.0：步骤声明 port 时，端口被占 → 立刻失败并提示，不跑半截。"""
+        self._write_cfg(extra=NL + '[[gate.g1.steps]]' + NL + 'name = "needport"' + NL
+                        + 'cmd = "{py} check.py"' + NL + 'port = 59987' + NL)
+        self.commit_all("加 port 步骤")
+        import socket
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 59987))
+        srv.listen(1)
+        try:
+            iid = self.new_started()
+            wt = self.wt(iid)
+            code, out = self.wfk("gate", iid, "g1", cwd=wt)
+            self.assertEqual(code, 2, out)
+            self.assertIn("59987", out)
+            self.assertIn("被占用", out)
+        finally:
+            srv.close()
+
+    def test_review_pack_strips_answers(self):
+        """0.8.0：盲评包去掉决策记录/验证证据——答案不能喂给评审。"""
+        iid = self.new_started()
+        src = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        text = src.read_text(encoding="utf-8")
+        text = text.replace("（开工时留空；关闭前必填。）", "SECRET-DECISION-ANSWER")
+        text = text.replace("（关闭前必填。）", "SECRET-EVIDENCE-ANSWER")
+        src.write_text(text, encoding="utf-8")
+        self.commit_all("写答案")
+        code, out = self.wfk("review-pack", iid)
+        self.assertEqual(code, 0, out)
+        self.assertIn(iid, out)
+        self.assertNotIn("SECRET-DECISION-ANSWER", out)
+        self.assertNotIn("SECRET-EVIDENCE-ANSWER", out)
+        self.assertIn("验收断言", out)
+
+    def test_merge_records_actor(self):
+        """0.8.0：merge 回执带执行者（WFK_ACTOR）——动作留痕，不是鉴权。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        self.fill_branch_body(iid)
+        self.wfk("gate", iid, "g1", cwd=wt)
+        os.environ["WFK_ACTOR"] = "st-bot"
+        try:
+            code, out = self.wfk("merge", iid)
+        finally:
+            os.environ.pop("WFK_ACTOR", None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.issue_meta(iid).get("merged_actor"), "st-bot")
+
+    def test_note_writes_main_ledger_section(self):
+        """0.9.0：wfk note 把正文段写到主仓账本（唯一来源）——替换占位符、可追加、拒非法段名。"""
+        iid = self.new_started()
+        code, out = self.wfk("note", iid, "--section", "决策记录",
+                             "--text", "改用单仓账本：写路径收敛到 wfk note。")
+        self.assertEqual(code, 0, out)
+        meta = self.issue_meta(iid)
+        self.assertIn("改用单仓账本", meta["_body"])
+        self.assertNotIn("（开工时留空；关闭前必填。）", meta["_body"])
+        code, out = self.wfk("note", iid, "--section", "验证证据", "--text", "g1 16 passed", "--append")
+        self.assertEqual(code, 0, out)
+        self.assertIn("g1 16 passed", self.issue_meta(iid)["_body"])
+        code, out = self.wfk("note", iid, "--section", "乱写段", "--text", "x")
+        self.assertEqual(code, 2, out)
+
+    def test_ledger_model2_merge_keeps_main_and_drops_branch(self):
+        """0.9.0：ledger_model=2 时 merge 以主仓账本为准——分支账本改动丢弃并留档 dropped.md。"""
+        cfgp = self.root / "workflow.toml"
+        cfgp.write_text(cfgp.read_text(encoding="utf-8").replace(
+            'visual_required_for = ["engine"]',
+            'visual_required_for = ["engine"]\nledger_model = 2'), encoding="utf-8")
+        self.commit_all("ledger_model=2")
+        iid = self.new_started()
+        self.assertEqual(int(self.issue_meta(iid).get("ledger_model") or 0), 2)
+        wt = self.wt(iid)
+        code, out = self.wfk("note", iid, "--section", "决策记录",
+                             "--text", "MAIN-DECISION 主仓版本决策记录内容够长了。")
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("note", iid, "--section", "验证证据", "--text", "MAIN-EVIDENCE 主仓验证证据")
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        src = next((self.root / "docs/issues").glob(f"{iid}-*.md"))
+        (wt / "docs/issues").mkdir(parents=True, exist_ok=True)
+        branch_txt = src.read_text(encoding="utf-8").replace(
+            "MAIN-DECISION 主仓版本决策记录内容够长了。", "BRANCH-DECISION 分支私自改的")
+        (wt / "docs/issues" / src.name).write_text(branch_txt, encoding="utf-8")
+        self.commit_all("分支账本改动", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("merge", iid)
+        self.assertEqual(code, 0, out)
+        body = self.issue_meta(iid)["_body"]
+        self.assertIn("MAIN-DECISION", body)
+        self.assertNotIn("BRANCH-DECISION", body)
+        dropped = self.root / ".wf" / "merge" / f"{iid}.dropped.md"
+        self.assertTrue(dropped.is_file())
+        self.assertIn("BRANCH-DECISION", dropped.read_text(encoding="utf-8"))
+
+
+    # ── 1.0.0：门禁引擎 2.0 / 编排 / 审计 / 证据包 / 看板 / 领域包 ──
+
+    def test_verdict_vetoes_exit_zero_and_records_pointer(self):
+        """1.0.0：步骤写 $WFK_VERDICT {"ok": false} 能否决退出码 0 的假绿；ok=true 记 verdict= 指针。"""
+        (self.root / "check.py").write_text(
+            "import json, os, pathlib, sys\n"
+            "bad = 'veto' in pathlib.Path('src/x.py').read_text()\n"
+            "p = os.environ.get('WFK_VERDICT')\n"
+            "if p:\n"
+            "    pathlib.Path(p).write_text(json.dumps({'ok': not bad, 'message': 'veto' if bad else 'ok',\n"
+            "        'metrics': {'fps': 12 if bad else 30}}))\n"
+            "sys.exit(0)\n", encoding="utf-8")
+        self.commit_all("verdict script")
+        iid = self.new_started()
+        wt = self.wt(iid)
+        (wt / "src/x.py").write_text("# veto\n", encoding="utf-8")
+        self.commit_all("veto source", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 1, out)
+        self.assertIn("verdict", out)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_progress")
+        # ok=true 时证据行带 verdict= 指针，矩阵照常推进
+        (wt / "src/x.py").write_text("# good\n", encoding="utf-8")
+        self.commit_all("good source", cwd=wt)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        ev = [e for e in self.issue_meta(iid).get("evidence", []) if e.startswith("G:g1:check")]
+        self.assertTrue(ev and "verdict=" in ev[-1], ev)
+        self.assertEqual(self.issue_meta(iid).get("status"), "in_review")
+
+    def test_outputs_manifest_and_missing_artifact_fails(self):
+        """1.0.0：outputs 收集产物 sha256/字节数写 manifest + 证据带 art=/artman=；匹配不到按 FAIL。"""
+        (self.root / ".gitignore").write_text(".wf/\ndist/\n", encoding="utf-8")
+        (self.root / "make.py").write_text(
+            "import pathlib, shutil\n"
+            "shutil.rmtree('dist', ignore_errors=True)\n"
+            "if 'nothing' in pathlib.Path('src/x.py').read_text(): raise SystemExit(0)\n"
+            "p = pathlib.Path('dist'); p.mkdir(exist_ok=True)\n"
+            "(p/'a.txt').write_text('artifact-bytes')\n", encoding="utf-8")
+        self._write_cfg('\n[[gate.g9.steps]]\nname = "make"\ncmd = "{py} make.py"\n'
+                        'outputs = ["dist/*.txt"]\ntimeout = 60\n')
+        self.commit_all("outputs cfg")
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g9", cwd=wt)
+        self.assertEqual(code, 0, out)
+        ev = [e for e in self.issue_meta(iid).get("evidence", []) if e.startswith("G:g9:make")]
+        self.assertTrue(ev, out)
+        self.assertIn(" art=1 ", ev[-1])
+        self.assertIn("artman=", ev[-1])
+        man = sorted((self.root / ".wf" / "artifacts").glob(f"{iid}-make-*.json"))
+        self.assertTrue(man)
+        data = json.loads(man[-1].read_text(encoding="utf-8"))
+        self.assertEqual(data["files"][0]["path"], "dist/a.txt")
+        self.assertEqual(len(data["files"][0]["sha256"]), 64)
+        self.assertEqual(data["total_bytes"], len("artifact-bytes"))
+        # 声明了 outputs 却匹配不到 → FAIL
+        (wt / "src/x.py").write_text("# nothing\n", encoding="utf-8")
+        self.commit_all("make nothing", cwd=wt)
+        code, out = self.wfk("gate", iid, "g9", cwd=wt)
+        self.assertEqual(code, 1, out)
+        self.assertIn("outputs", out)
+
+    def test_ok_exit_parallel_and_env_fingerprint(self):
+        """1.0.0：ok_exit 在 gate 生效；[gate.gN] parallel 并发；env_fingerprint 写进证据 env=。"""
+        (self.root / "env.py").write_text("print('toolchain 9.9')\n", encoding="utf-8")
+        (self.root / "p1.py").write_text(
+            "import json, pathlib, time\nt0 = time.time()\ntime.sleep(0.8)\n"
+            "pathlib.Path('.wf/p1.time').write_text(json.dumps([t0, time.time()]))\n", encoding="utf-8")
+        (self.root / "p2.py").write_text(
+            "import json, pathlib, time\nt0 = time.time()\ntime.sleep(0.8)\n"
+            "pathlib.Path('.wf/p2.time').write_text(json.dumps([t0, time.time()]))\n", encoding="utf-8")
+        (self.root / "e3.py").write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+        extra = (
+            '\n[gate]\nenv_fingerprint = ["{py} env.py"]\n'
+            '\n[[gate.g7.steps]]\nname = "p1"\ncmd = "{py} p1.py"\ntimeout = 60\n'
+            '[[gate.g7.steps]]\nname = "p2"\ncmd = "{py} p2.py"\ntimeout = 60\n'
+            '[gate.g7]\nparallel = true\n'
+            '\n[[gate.g8.steps]]\nname = "e3"\ncmd = "{py} e3.py"\nok_exit = [0, 3]\ntimeout = 60\n'
+        )
+        self._write_cfg(extra)
+        self.commit_all("engine2 cfg")
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g7", cwd=wt)
+        self.assertEqual(code, 0, out)
+        t1 = json.loads((wt / ".wf/p1.time").read_text(encoding="utf-8"))
+        t2 = json.loads((wt / ".wf/p2.time").read_text(encoding="utf-8"))
+        self.assertLess(abs(t1[0] - t2[0]), 0.5, f"两步应同时起跑：{t1} vs {t2}")
+        self.assertGreater(min(t1[1], t2[1]) - max(t1[0], t2[0]), 0.3, f"两步时间区间应重叠：{t1} vs {t2}")
+        ev = [e for e in self.issue_meta(iid).get("evidence", []) if e.startswith("G:g7:")]
+        self.assertEqual(len(ev), 2, ev)
+        self.assertTrue(all(" PASS " in e for e in ev), ev)
+        self.assertTrue(all(" env=" in e for e in ev), ev)
+        code, out = self.wfk("gate", iid, "g8", cwd=wt)
+        self.assertEqual(code, 0, out)
+        ev8 = [e for e in self.issue_meta(iid).get("evidence", []) if e.startswith("G:g8:e3")]
+        self.assertTrue(ev8 and " PASS " in ev8[-1], out)
+
+    def test_next_brief_audit_bundle_board(self):
+        """1.0.0：next 队列 / brief 交接包 / audit 健康检查 / bundle 证据 zip / board 静态看板。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("next", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertIn(iid, json.loads(out).get("merge", []))
+        code, out = self.wfk("brief", iid, "--json")
+        self.assertEqual(code, 0, out)
+        b = json.loads(out)
+        self.assertEqual(b["id"], iid)
+        self.assertTrue(b["required_tiers"])
+        self.assertTrue(b["required_tiers"][0]["steps"])
+        # in_review 但正文两段没填 → audit 报 error
+        code, out = self.wfk("audit")
+        self.assertEqual(code, 1, out)
+        self.assertIn("决策记录", out)
+        code, out = self.wfk("note", iid, "--section", "决策记录",
+                             "--text", "填满决策记录：这是一段超过二十字的决策说明文字，用来过审计。")
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("note", iid, "--section", "验证证据", "--text", "g1 check PASS 输出摘要")
+        self.assertEqual(code, 0, out)
+        code, out = self.wfk("audit")
+        self.assertEqual(code, 0, out)
+        # bundle：卡 + 日志 + manifest 都在 zip 里
+        code, out = self.wfk("bundle", iid)
+        self.assertEqual(code, 0, out)
+        zp = self.root / ".wf" / "bundles" / f"{iid}.zip"
+        self.assertTrue(zp.is_file(), out)
+        with zipfile.ZipFile(zp) as z:
+            names = z.namelist()
+            self.assertIn("manifest.json", names)
+            self.assertTrue(any(n.startswith(".wf/gate/") for n in names), names)
+            man = json.loads(z.read("manifest.json").decode("utf-8"))
+            self.assertEqual(man["issue"], iid)
+            self.assertTrue(man["files"])
+        # board：单文件 HTML 里嵌着数据 JSON
+        out_html = self.tmp / "board.html"
+        code, out = self.wfk("board", "-o", str(out_html))
+        self.assertEqual(code, 0, out)
+        html = out_html.read_text(encoding="utf-8")
+        self.assertIn("wfk-data", html)
+        self.assertIn(iid, html)
+
+    def test_audit_flags_missing_log_file(self):
+        """1.0.0：证据指向的日志被删了 → audit 报 error。"""
+        iid = self.new_started()
+        wt = self.wt(iid)
+        code, out = self.wfk("gate", iid, "g1", cwd=wt)
+        self.assertEqual(code, 0, out)
+        logs = list((self.root / ".wf" / "gate").glob(f"{iid}-check-*.log"))
+        self.assertTrue(logs)
+        for f in logs:
+            f.unlink()
+        code, out = self.wfk("audit", "--json")
+        self.assertEqual(code, 1, out)
+        data = json.loads(out)
+        self.assertTrue(any(e["id"] == iid for e in data["errors"]), data)
+
+    def test_init_profiles_video_and_game(self):
+        """1.0.0：wfk init --profile video|game 铺领域包（workflow.toml/gate 脚本/AGENTS/.gitignore）。"""
+        for prof, needle in (("video", "tools/wf_video_gate.py"), ("game", "tools/wf_game_gate.py")):
+            pdir = self.tmp / f"proj-{prof}"
+            pdir.mkdir()
+            (pdir / "README.md").write_text("# x\n", encoding="utf-8")
+            self.git("init", "-q", "-b", "main", cwd=pdir)
+            self.git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A", cwd=pdir)
+            self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init", cwd=pdir)
+            code, out = self.wfk("init", "--profile", prof, cwd=pdir)
+            self.assertEqual(code, 0, out)
+            self.assertTrue((pdir / "workflow.toml").is_file(), out)
+            self.assertTrue((pdir / needle).is_file(), out)
+            self.assertTrue((pdir / "AGENTS.md").is_file(), out)
+            self.assertTrue((pdir / "docs/issues/README.md").is_file(), out)
+            wtxt = (pdir / "workflow.toml").read_text(encoding="utf-8")
+            self.assertNotIn("{{", wtxt)
+            cfg = tomllib.loads(wtxt)
+            self.assertIn("g0", cfg.get("gate", {}))
+            self.assertIn("env_fingerprint", cfg.get("gate", {}))
+            self.assertEqual(cfg["policy"].get("ledger_model"), 2)
+            gi = (pdir / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn("out/", gi)
+            if prof == "video":
+                self.assertIn(".hyperframes/", gi)

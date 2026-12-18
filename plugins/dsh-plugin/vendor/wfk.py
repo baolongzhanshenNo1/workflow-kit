@@ -20,17 +20,21 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
 import tomllib
 
-__version__ = "0.7.4"
+__version__ = "1.0.0"
 
 STATUSES = ["proposed", "approved", "in_progress", "in_review", "blocked", "merged", "dropped"]
 ACTIVE = {"approved", "in_progress", "in_review", "blocked"}
 FM = "+++"
 LOCK_TTL = 180  # 秒；超过这个心跳年龄视为僵尸锁
+# 1.0.0：层内并行步骤共享同一个 Issue 对象——所有 meta 读改写/落盘都必须走这把锁。
+_META_LOCK = threading.Lock()
 
 # 账本分类（2026-11-17）：产品的进步、尺子的进步、流程的进步必须能分开数。
 KINDS = ["engine", "measure", "process", "hygiene", "unclassified"]
@@ -99,10 +103,67 @@ def required_tiers(cfg: dict, kind: str) -> list[str]:
     return out
 
 
+def kinds_of(cfg: dict) -> list[str]:
+    """0.8.0：分类表从配置读——`[policy].kinds` 可声明新种类（release/ui/latex…），
+    不必改工具、不必升版本烧掉全仓证据。缺省用内置 KINDS。"""
+    pol = policy_cfg(cfg)
+    ks = pol.get("kinds")
+    if not ks:
+        return list(KINDS)
+    return [str(k) for k in ks]
+
+
+def required_tiers_for(cfg: dict, meta: dict) -> list[str]:
+    """0.8.0：card 级 `gate_tiers` 覆盖 kind 默认矩阵。
+
+    覆盖绕过按 kind 设计的门禁层（如纯前端不跑 docx 视觉），所以必须带用户签字位
+    `tiers_approved_by`——工人自填无效（否则等于被测方自己拼尺子）；签名只是留痕，
+    不是鉴权。未覆盖时等价于 required_tiers(cfg, kind)。
+    """
+    kind = meta.get("kind") or "unclassified"
+    base = required_tiers(cfg, kind)
+    ov = meta.get("gate_tiers")
+    if not ov:
+        return base
+    ov = [str(t) for t in ov]
+    for t in ov:
+        if not re.match(r"^g\d+(\.\d+)?$", t):
+            die(f"gate_tiers 里的层名不合法：{t!r}（形如 g0/g1/g1.5/g2）")
+    if ov == base:
+        return base
+    if not str(meta.get("tiers_approved_by") or "").strip():
+        die(f"{meta.get('id', '?')} 的 gate_tiers={ov} 与 kind={kind} 的默认矩阵 {base} 不同，"
+            "缺 tiers_approved_by 用户签字——门禁层不能由被测方自己减。")
+    return ov
+
+
+def actor() -> str:
+    """0.8.0：动作执行者（留痕用，不是鉴权）——`WFK_ACTOR` 优先，否则系统用户名。"""
+    a = (os.environ.get("WFK_ACTOR") or "").strip()
+    if a:
+        return a
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def ledger_model_of(meta: dict) -> int:
+    """账本模型（0.9.0）：2 = 主仓单一来源（`wfk note` 写主仓；merge 以主仓为准、分支账本改动丢弃）；
+    1/缺省 = 旧模型（front-matter 取主仓、正文取分支）。由 `wfk start` 依 `[policy].ledger_model`
+    写到卡上——旧分支按卡上缺省走旧语义，不受配置改动影响。"""
+    try:
+        return int(meta.get("ledger_model") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 def _steps_signature(cfg: dict, tier: str) -> str:
     '''层步骤定义签名（0.6.3/R18）：命令/条件/env 任何一项演进都算配置变了——
     分支证据在旧配置下跑的，合并后配置不同则证据不能跟着进主干。'''
-    keys = ('name', 'cmd', 'env', 'when_scope', 'cwd', 'serial', 'ok_exit')
+    keys = ('name', 'cmd', 'env', 'when_scope', 'cwd', 'serial', 'port', 'ok_exit',
+            'outputs', 'parallel')
     return json.dumps([{k: s.get(k) for k in keys} for s in tier_steps(cfg, tier)],
                       ensure_ascii=False, sort_keys=True)
 
@@ -1070,6 +1131,38 @@ def cmd_scan(args, root, cfg):
         "kinds": dict(sorted(kinds.items())),
         "merged_engine_without_visual": merged_no_visual,
     }
+    # 0.8.0：老化巡检——只进文本输出。--json 必须保持 clock-free（"今天"一旦参与
+    # 计算，cron 每天都会判"输出变了"而误报）。
+    _aging_cfg = policy_cfg(cfg).get("aging") or {}
+    try:
+        _prop_days = int(_aging_cfg.get("proposed_days", 30))
+        _prog_days = int(_aging_cfg.get("in_progress_days", 14))
+    except (TypeError, ValueError):
+        _prop_days, _prog_days = 30, 14
+    _today = date.today()
+    _status_of = {i.id: (i.meta.get("status") or "") for i in issues}
+
+    def _days_since(s):
+        try:
+            return (_today - date.fromisoformat(str(s)[:10])).days
+        except Exception:  # noqa: BLE001
+            return -1
+
+    aging_lines: list[str] = []
+    for i in issues:
+        st = i.meta.get("status") or ""
+        if st == "proposed":
+            d = _days_since(i.meta.get("created") or i.meta.get("updated"))
+            if d > _prop_days:
+                aging_lines.append(f"{i.id} proposed {d}d（待裁决：批准还是丢）")
+        elif st == "in_progress":
+            d = _days_since(i.meta.get("updated"))
+            if d > _prog_days:
+                aging_lines.append(f"{i.id} in_progress {d}d 无进展（停摆？查提交/脏面/残留进程）")
+        elif st == "blocked":
+            bs = [str(x) for x in (i.meta.get("blocked_by") or [])]
+            if bs and all(_status_of.get(x) in ("merged", "dropped") for x in bs):
+                aging_lines.append(f"{i.id} blocked_by 已全部完成（{', '.join(bs)}）——可 unblock")
     if args.json:  # 必须确定性：不含时钟，monitor 才能靠"输出变了"唤醒
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
@@ -1081,6 +1174,10 @@ def cmd_scan(args, root, cfg):
         print("写作用域冲突:")
         for a, b, s in conflicts:
             print(f"  {a} × {b}: {s}")
+    if aging_lines:
+        print(f"老化     {len(aging_lines)}:")
+        for x in aging_lines:
+            print(f"  {x}")
     return 0
 
 
@@ -1101,8 +1198,16 @@ def cmd_approve(args, root, cfg):
                 + "\n  - ".join(bad)
                 + "\n  合法形状：`A1: {py} -m pytest -q tests/test_x.py` 或 `A2: MANUAL: by=我 how=看渲染图标题是否居中`")
     kind = (m.get("kind") or "unclassified").strip()
-    if kind not in KINDS:
-        die(f"{iss.id} 的 kind='{kind}' 不合法，只能是：{', '.join(KINDS)}")
+    _kinds = kinds_of(cfg)
+    if kind not in _kinds:
+        die(f"{iss.id} 的 kind='{kind}' 不合法，只能是：{', '.join(_kinds)}"
+            f"（新种类在 [policy].kinds 声明）")
+    _gt = m.get("gate_tiers")
+    if _gt and [str(t) for t in _gt] != required_tiers(cfg, kind) \
+            and not str(m.get("tiers_approved_by") or "").strip():
+        die(f"{iss.id} 的 gate_tiers={list(_gt)} 与 kind={kind} 默认矩阵 "
+            f"{required_tiers(cfg, kind)} 不同，缺 tiers_approved_by 用户签字——"
+            f"门禁层不能由被测方自己减。")
     if pol.get("require_kind", True) and kind == "unclassified":
         die(f"{iss.id} 没有分类（kind）—— 批准前在 front-matter 补一行："
             f"kind = \"engine|measure|process|hygiene\"（engine=改产品，measure=修尺子）")
@@ -1202,6 +1307,8 @@ def cmd_start(args, root, cfg):
         # 口径：非首次开工（含 bootstrap 失败后的原地重试）= 一次回工。
         m["rework"] = int(m.get("rework") or 0) + 1
         print(f"[rework] {iss.id} 第 {m['rework']} 次回工")
+    if int(policy_cfg(cfg).get("ledger_model") or 1) == 2:
+        m["ledger_model"] = 2      # 0.9.0：账本单一来源（wfk note 写主仓；merge 主仓为准）
     m.update({"status": "in_progress", "branch": branch, "worktree": str(wt),
               "owner": args.owner or os.environ.get("WF_OWNER", "")})
     iss.save(meta=m)
@@ -1255,6 +1362,36 @@ def tree_of(cfg: dict, repo: Path, rev: str = "HEAD") -> str:
     return commit_tree(repo, rev, exclude=str(cfg.get("issue_dir", "docs/issues")))
 
 
+_ENV_FP_CACHE: dict[tuple[str, tuple[str, ...]], str] = {}
+
+
+def env_fingerprint(root: Path, cfg: dict) -> str:
+    """1.0.0：`[gate].env_fingerprint = ["python --version", "node --version"]` → 8 位指纹。
+
+    同一份代码在不同工具链（node/godot/ffmpeg/Word 版本）上跑出的绿不是同一件事。
+    未配置返回空串（证据行不加 env=，旧项目零影响）。按 root+命令表缓存一次。
+    """
+    cmds = tuple(str(c) for c in ((cfg.get("gate") or {}).get("env_fingerprint") or []))
+    if not cmds:
+        return ""
+    key = (str(root), cmds)
+    if key in _ENV_FP_CACHE:
+        return _ENV_FP_CACHE[key]
+    parts = []
+    for c in cmds:
+        cc = (c.replace("{py}", f'"{venv_python(root)}"').replace("{root}", f'"{root}"'))
+        try:
+            r = subprocess.run(cc, shell=True, cwd=str(root), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=20)
+            line = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            parts.append(f"{c}=> {(line[0] if line else '').strip()}")
+        except Exception as exc:  # noqa: BLE001
+            parts.append(f"{c}=> !{type(exc).__name__}")
+    fp = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:8]
+    _ENV_FP_CACHE[key] = fp
+    return fp
+
+
 def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str = "",
              template: str = "", tier: str = "") -> str:
     """跑一步门禁。返回 "pass" / "fail" / "skip"。
@@ -1272,11 +1409,12 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
 
     def _skip(why: str) -> str:
         print(f"  skip {step['name']}（{why}）")
-        ev = iss.meta.setdefault("evidence", [])
-        line = f"G:{tier or 'gate'}:{step['name']} SKIP reason={why} @{sha} cfg={cfgid}"
-        if line not in ev:
-            ev.append(line)
-            iss.save(meta=iss.meta)
+        with _META_LOCK:
+            ev = iss.meta.setdefault("evidence", [])
+            line = f"G:{tier or 'gate'}:{step['name']} SKIP reason={why} @{sha} cfg={cfgid}"
+            if line not in ev:
+                ev.append(line)
+                iss.save(meta=iss.meta)
         return "skip"
 
     scope = iss.meta.get("write_scope", [])
@@ -1295,11 +1433,12 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         if tier.startswith("g2") and not g2_blocks_of(iss.body or ""):
             # 无 g2 块的卡在这层必然跑不出断言——明确红（配置/卡错误），不是 skip。
             print(f"  FAIL {step['name']}：卡里没有 ```g2 块，{tier} 层无从断言（这是卡错误，不是 skip）")
-            ev = iss.meta.setdefault("evidence", [])
-            line = f"G:{tier or 'gate'}:{step['name']} FAIL reason=no-g2-block @{sha} cfg={cfgid}"
-            if line not in ev:
-                ev.append(line)
-                iss.save(meta=iss.meta)
+            with _META_LOCK:
+                ev = iss.meta.setdefault("evidence", [])
+                line = f"G:{tier or 'gate'}:{step['name']} FAIL reason=no-g2-block @{sha} cfg={cfgid}"
+                if line not in ev:
+                    ev.append(line)
+                    iss.save(meta=iss.meta)
             return "fail"
     if "{template}" in cmd and not template:
         return _skip("需要 --template")
@@ -1340,7 +1479,41 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     if step.get("serial"):
         lock = Lock(root, step["serial"], iss.id)
         lock.acquire()
+    if step.get("port"):
+        # 0.8.0：端口互斥的快速失败。serial 锁管 wfk 自己的并发；这里 socket 探活管
+        # 别的进程（本机在跑的服务 / 另一个工人起着的服务器）。只在步骤显式声明 port 时做。
+        import socket
+        try:
+            _port = int(step["port"])
+        except (TypeError, ValueError):
+            if lock:
+                lock.release()
+            die(f"步骤 {step['name']} 的 port 不是整数：{step.get('port')!r}")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+            _s.settimeout(0.5)
+            try:
+                _s.bind(("127.0.0.1", _port))
+            except OSError:
+                if lock:
+                    lock.release()
+                die(f"步骤 {step['name']} 需要的端口 {_port} 被占用——"
+                    f"先停掉占用进程（另一 issue 的服务 / 本机运行中的应用），"
+                    f"或把本单标 blocked 等资源释放。")
     started = time.time()
+    # run-id 日志（0.6.0）：时间戳排序即新旧排序 + pid 防同秒碰撞；
+    # 1.0.0：verdict 与 artifacts 文件与日志同 runid，三者一一对应可回放。
+    runid = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    logdir = root / ".wf" / "gate"
+    logdir.mkdir(parents=True, exist_ok=True)
+    log = logdir / f"{iss.id}-{step['name']}-{runid}.log"
+    verdict_dir = root / ".wf" / "verdicts"
+    verdict_dir.mkdir(parents=True, exist_ok=True)
+    verdict_path = verdict_dir / f"{iss.id}-{step['name']}-{runid}.json"
+    if verdict_path.exists():
+        try:
+            verdict_path.unlink()
+        except OSError:
+            pass
     print(f"  run  {step['name']}: {cmd}")
     # 0.6.2（外部评审 R14）：步骤 env 与 verify 同一构造——空值=从环境里删除该变量
     # （PYTHONPATH="" 等文档写法从此在 gate 真正生效），非空=覆盖。
@@ -1351,6 +1524,13 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         else:
             env[k] = str(v)
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 1.0.0：步骤上下文（verdict 文件位置 / 层 / 步骤名 / issue）——脚本不用猜路径。
+    env["WFK_VERDICT"] = str(verdict_path)
+    env["WFK_TIER"] = tier or ""
+    env["WFK_STEP"] = step["name"]
+    env["WFK_ISSUE"] = iss.id
+    env["WFK_ROOT"] = str(root)
+    env["WFK_WT"] = str(wt)
     # 0.6.2（外部评审 R09/F02）：受测输入的指纹在执行前后必须一致——命令退出 0
     # 但中途改了工作区 = 这次运行**无效**（证据不写 clean=yes），合并闸按 FAIL 对待。
     # 修测试的「修复器」、代码生成器、另一会话误写，都属于这一类。
@@ -1361,6 +1541,15 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         st_fp = "|".join(worktree_dirty(bd, _fp_ignore))
         return head_fp, st_fp
     pre_head, pre_status = _wt_fingerprint(base_dir)
+    # 1.0.0：ok_exit 在 gate 真生效（以前只有 verify 认它）——整数或整数数组。
+    _ok_exit = step.get("ok_exit", 0)
+    if not isinstance(_ok_exit, (list, tuple)):
+        _ok_exit = [_ok_exit]
+    try:
+        ok_exits = [int(x) for x in _ok_exit]
+    except (TypeError, ValueError):
+        ok_exits = [0]
+    rc = -999
     try:
         r = subprocess.run(
             cmd,
@@ -1374,7 +1563,8 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
             timeout=step.get("timeout") or None,
         )
         out = (r.stdout or "") + (r.stderr or "")
-        ok = r.returncode == 0
+        rc = r.returncode
+        ok = rc in ok_exits
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else ""
         ok = False
@@ -1388,18 +1578,67 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
         out += ("\n[wfk] 执行前后工作区指纹不一致"
                 f"（HEAD {pre_head[:8]}→{post_head[:8]}，status {pre_status}→{post_status}）："
                 "受测输入被本步骤或并行会话改动，本次运行无效（外部评审 F02）。\n")
+    # ── 1.0.0：结构化裁决（verdict）──────────────────────────────────────
+    # 步骤往 $WFK_VERDICT 写 JSON：{"ok": true/false, "message": "...", "metrics": {...}}。
+    # ok:false 能把退出 0 的「假绿」一票否决（例如渲染脚本没报错但断言不达标）。
+    extra_toks = []
+    if verdict_path.is_file():
+        try:
+            vd = json.loads(verdict_path.read_text(encoding="utf-8"))
+            if isinstance(vd, dict):
+                if vd.get("ok") is False:
+                    ok = False
+                    out += ("\n[wfk] verdict ok=false："
+                            + str(vd.get("message") or "")[:300] + "\n")
+                elif vd.get("ok") is True and not ok:
+                    out += (f"\n[wfk] verdict ok=true 但退出码 {rc} 不在 {ok_exits}"
+                            "——退出码优先，仍按 FAIL\n")
+                extra_toks.append("verdict=" + verdict_path.relative_to(root).as_posix())
+            else:
+                out += "\n[wfk] verdict JSON 不是对象——忽略\n"
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            out += f"\n[wfk] verdict JSON 解析失败：{exc}（按 FAIL）\n"
+    # ── 1.0.0：产物清单（outputs）────────────────────────────────────────
+    # 步骤声明 outputs = ["out/*.mp4", ...]：收集文件 sha256 + 字节数写 manifest；
+    # 声明了却一个都没匹配到 = FAIL（防「渲染脚本假装成功」）。
+    outputs_pat = step.get("outputs") or []
+    if outputs_pat and ok:
+        matched = []
+        for pat in outputs_pat:
+            for fp in sorted(wt.glob(str(pat))):
+                if fp.is_file() and fp not in matched:
+                    matched.append(fp)
+        if not matched:
+            ok = False
+            out += (f"\n[wfk] outputs {outputs_pat} 声明了但匹配不到任何文件"
+                    "——声明产物缺失按 FAIL\n")
+        else:
+            arts = []
+            for fp in matched:
+                try:
+                    arts.append({"path": fp.relative_to(wt).as_posix(),
+                                 "size": fp.stat().st_size,
+                                 "sha256": _file_sha256(fp)})
+                except OSError:
+                    arts.append({"path": fp.relative_to(wt).as_posix(),
+                                 "size": None, "sha256": None})
+            aman = {"issue": iss.id, "tier": tier, "step": step["name"], "runid": runid,
+                    "commit": sha, "tree": tree, "patterns": list(outputs_pat),
+                    "files": arts, "total_bytes": sum(a["size"] or 0 for a in arts)}
+            adir = root / ".wf" / "artifacts"
+            adir.mkdir(parents=True, exist_ok=True)
+            ap = adir / f"{iss.id}-{step['name']}-{runid}.json"
+            ap.write_text(json.dumps(aman, ensure_ascii=False, indent=2), encoding="utf-8")
+            artsha = hashlib.sha256(ap.read_bytes()).hexdigest()[:8]
+            extra_toks += ["art=" + str(len(arts)), "artsha=" + artsha,
+                           "artman=" + ap.relative_to(root).as_posix()]
+            print(f"    产物 {len(arts)} 个 / {aman['total_bytes']}B → {ap.relative_to(root)}")
     dur = int(time.time() - started)
     # 成本自记账（2026-11-18）：以前 cost_wall_min 永远 0，stats 的中位墙钟是摆设。
     # 门禁本来就测得到每步耗时，这里按秒累加、展示按分钟取整。
-    iss.meta["cost_wall_min"] = int(iss.meta.get("cost_wall_min") or 0) + max(1, round(dur / 60))
-    logdir = root / ".wf" / "gate"
-    logdir.mkdir(parents=True, exist_ok=True)
-    # run-id 日志（0.6.0）：固定名会被重跑覆盖，账本里的 log= 指针指向的可能是
-    # 另一次运行的内容——审计链在时间维度断裂（外部评审 E-09 残留）。
-    # 文件名按时间戳排序即按新旧排序，旧证据永远指向旧文件，不被覆盖。
-    # pid 后缀防同秒碰撞（脚本化重跑）。
-    runid = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    log = logdir / f"{iss.id}-{step['name']}-{runid}.log"
+    with _META_LOCK:
+        iss.meta["cost_wall_min"] = int(iss.meta.get("cost_wall_min") or 0) + max(1, round(dur / 60))
     header = (f"# tier={tier or '-'} step={step['name']} commit={sha} tree={tree} "
               f"cfg={cfgid} exit={0 if ok else 1} dur={dur}s\n")
     log.write_text(header + f"$ {cmd}\n\n{out}", encoding="utf-8")
@@ -1420,11 +1659,15 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     print(f"  {'PASS' if ok else 'FAIL'} ({dur}s) → {log.relative_to(root)}")
     if tail:
         print("    " + tail.replace("\n", "\n    "))
-    ev = iss.meta.setdefault("evidence", [])
     # 证据格式（2026-11-18）：commit + tree + clean + cfg 四件套，合并闸按它复核。
     # 老格式（只有 @sha）不再被认作有效证据——补提交/脏树都会被它掩盖。
+    # 1.0.0：可选追加 env=（工具链指纹）/ verdict= / art= artsha= artman=（产物清单）。
+    _envfp = env_fingerprint(root, cfg)
+    toks = " ".join(extra_toks)
     common = (f"@{sha} tree={tree} cfg={cfgid} wfk={__version__} "
-              f"log={log.relative_to(root).as_posix()}")
+              f"log={log.relative_to(root).as_posix()}"
+              + (f" env={_envfp}" if _envfp else "")
+              + (f" {toks}" if toks else ""))
     if ok:
         line = f"G:{tier or 'gate'}:{step['name']} PASS {dur}s clean=yes {common}"
     else:
@@ -1432,10 +1675,12 @@ def run_step(root: Path, cfg: dict, wt: Path, iss: Issue, step: dict, doc: str =
     # 同层同步骤同提交重跑 = 覆盖旧行，不是追加（0.6.0：日志带 run-id 后整行必然
     # 不同，靠「整行相等」去重失效，会堆出一串只有 log= 不同的重复证据）。
     # 顺带清掉该步的 SKIP 行：真跑过就取代「缺 --doc 跳过」的占位。
-    prefix = f"G:{tier or 'gate'}:{step['name']} "
-    ev[:] = [e for e in ev if not (str(e).startswith(prefix) and f"@{sha}" in str(e))]
-    ev.append(line)
-    iss.save(meta=iss.meta)
+    with _META_LOCK:
+        ev = iss.meta.setdefault("evidence", [])
+        prefix = f"G:{tier or 'gate'}:{step['name']} "
+        ev[:] = [e for e in ev if not (str(e).startswith(prefix) and f"@{sha}" in str(e))]
+        ev.append(line)
+        iss.save(meta=iss.meta)
     return "pass" if ok else "fail"
 
 
@@ -1581,7 +1826,7 @@ def compute_readiness(iss: "Issue", cfg: dict, head: str, tree: str,
     返回 (ok, missing[说明], waived[说明])。merge 与 gate 共用这一处判断。
     """
     kind = iss.meta.get("kind") or "unclassified"
-    need = required_tiers(cfg, kind)
+    need = required_tiers_for(cfg, iss.meta)
     visual_kinds = policy_list(cfg, "visual_required_for", ["engine"])
     missing: list[str] = []
     waived: list[str] = []
@@ -1659,7 +1904,7 @@ def gate_preflight(cfg: dict, iss: "Issue", wt: Path) -> None:
 def show_status(iss: "Issue", cfg: dict, wt: Path) -> int:
     head, tree = short_sha(wt), tree_of(cfg, wt)
     kind = iss.meta.get("kind") or "unclassified"
-    need = required_tiers(cfg, kind)
+    need = required_tiers_for(cfg, iss.meta)
     print(f"{iss.id}  status={iss.meta.get('status')}  kind={kind}  HEAD=@{head} tree={tree}")
     ok, missing, waived = compute_readiness(iss, cfg, head, tree, cfgid=cfg_blob(wt), changed=changed_files(wt, default_branch(cfg, iss.meta.get("repo", "main"))) if wt.exists() else [])
     for tier in need:
@@ -1692,21 +1937,40 @@ def cmd_gate(args, root, cfg):
         return show_status(iss, gate_cfg, wt)
     gate_preflight(gate_cfg, iss, wt)
     kind = iss.meta.get("kind") or "unclassified"
-    tiers = [args.tier] if args.tier else required_tiers(gate_cfg, kind)
+    tiers = [args.tier] if args.tier else required_tiers_for(gate_cfg, iss.meta)
     ok_all = True
     for tier in tiers:
         steps = tier_steps(gate_cfg, tier)
         if not steps:
             die(f"[{tier}] 没有配置任何步骤 —— 空门禁不能当绿灯（这是配置错误，不是 skip）")
         print(f"[{tier}] {iss.id}")
-        for step in steps:
-            res = run_step(root, gate_cfg, wt, iss, step, args.doc or "",
-                           getattr(args, "template", "") or "", tier=tier)
-            if res == "fail":
+        tier_cfg = (gate_cfg.get("gate") or {}).get(tier.replace(".", "_")) or {}
+        if tier_cfg.get("parallel") and len(steps) > 1:
+            # 1.0.0：层内并发——`[gate.g1] parallel = true`（+ 可选 [gate] parallel_max）。
+            # 证据写入有 _META_LOCK 保护；串行锁/端口探活仍按步骤声明各自生效。
+            maxw = (gate_cfg.get("gate") or {}).get("parallel_max") or 4
+            try:
+                maxw = max(1, min(int(maxw), len(steps)))
+            except (TypeError, ValueError):
+                maxw = min(4, len(steps))
+            print(f"  [parallel] {len(steps)} 步并发（max_workers={maxw}）")
+            with ThreadPoolExecutor(max_workers=maxw) as ex:
+                futs = [ex.submit(run_step, root, gate_cfg, wt, iss, st,
+                                  args.doc or "", getattr(args, "template", "") or "",
+                                  tier) for st in steps]
+                results = [f.result() for f in futs]
+            if "fail" in results:
                 ok_all = False
                 break
-        if not ok_all:
-            break
+        else:
+            for step in steps:
+                res = run_step(root, gate_cfg, wt, iss, step, args.doc or "",
+                               getattr(args, "template", "") or "", tier=tier)
+                if res == "fail":
+                    ok_all = False
+                    break
+            if not ok_all:
+                break
     if not ok_all:
         print(f"{iss.id} gate 未通过；issue 状态不变")
         return 1
@@ -1934,6 +2198,7 @@ def cmd_merge(args, root, cfg):
     """
     iss = load_issue_by_id(root, cfg, args.id)
     m = iss.meta
+    v2 = ledger_model_of(m) == 2     # 0.9.0：主仓单一来源模型（分支账本一律丢弃）
     if m.get("status") != "in_review":
         # 顺手把缺哪层打出来：只报"状态不对"会让人以为跑一次 gate 就行。
         # 0.7.4（EZI-0084 实撞）：这里曾把分支名当 base 传成三个参数，签名是
@@ -1956,7 +2221,7 @@ def cmd_merge(args, root, cfg):
             # 不信旧状态字段——与 merge 本来就要重算矩阵的口径一致。
             m["status"] = "in_review"
             iss.save(meta=m)
-            print(f"{iss.id} → in_review（合并前重算矩阵齐：{' / '.join(required_tiers(cfg, m.get('kind') or 'unclassified'))}）")
+            print(f"{iss.id} → in_review（合并前重算矩阵齐：{' / '.join(required_tiers_for(cfg, m))}）")
         else:
             tip = ("\n  完成矩阵还缺：\n  - " + "\n  - ".join(_miss)) if _miss else ""
             die(f"{iss.id} 状态是 {m.get('status')}，不能合并（应在 in_review）。{tip}"
@@ -1993,7 +2258,13 @@ def cmd_merge(args, root, cfg):
                           _git(cand, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
                           if c.strip()]
             if rel_issue and conflicted == [rel_issue]:
-                _resolve_ledger_conflict(cand, rel_issue, cand / rel_issue)
+                if v2:
+                    # 0.9.0：v2 账本以主仓（候选树 ours=base 侧）为准——分支版直接丢弃
+                    _git(cand, "checkout", "--ours", "--", rel_issue)
+                    _git(cand, "add", "--", rel_issue)
+                    _git(cand, "commit", "-q", "--no-edit")
+                else:
+                    _resolve_ledger_conflict(cand, rel_issue, cand / rel_issue)
             else:
                 die(f'{iss.id} 候选合并冲突（不是账本-only）：{conflicted[:5]}——合并前必须人工处理')
         # R18：合并后配置 vs 分支证据配置——必需层步骤定义必须一致
@@ -2002,7 +2273,7 @@ def cmd_merge(args, root, cfg):
         if _wt_path.is_dir() and (_wt_path / CFG_FILE).is_file():
             _cfg_branch = load_cfg(_wt_path)
             _cfg_cand = load_cfg(cand)
-            for _tier in required_tiers(_cfg_branch, _kind):
+            for _tier in required_tiers_for(_cfg_branch, iss.meta):
                 _sig_branch = _steps_signature(_cfg_branch, _tier)
                 _sig_cand = _steps_signature(_cfg_cand, _tier)
                 if _sig_branch != _sig_cand:
@@ -2053,7 +2324,7 @@ def cmd_merge(args, root, cfg):
     # 代码已进主干才发现"账本关不掉"为时已晚。not_covered 与 g2 基线对在这里就拦。
     # 正文取**分支版**卡（两套协作惯例都覆盖：正文改主仓时分支版与主仓一致）。
     _close_view = None
-    if rel_issue:
+    if rel_issue and not v2:      # v2：正文在主仓账本里，merge 不看分支版
         _at = card_at(rp, branch, rel_issue)
         if _at:
             class _CardView:  # noqa: D401 - 轻量只读视图
@@ -2093,6 +2364,10 @@ def cmd_merge(args, root, cfg):
 
     # 盲评时效（0.6.0）：评的是哪个提交，就只对那个提交有效。旧实现只存不校验：
     # A 提交上 PASS、分支推进到 B，也能带着旧结论合并（评审 E-10g 后半）。
+    for _sf in ("gate_config_approved_by", "visual_skipped_by", "tiers_approved_by"):
+        _sv = str(m.get(_sf) or "").strip()
+        if _sv and "|" not in _sv:
+            print(f"[warn] {_sf} 是自由字符串（{_sv[:30]}）——新签法记出处：<谁> | <日期> | <原话摘要>")
     reviews = list(m.get("reviews") or [])
     if reviews and not (m.get('review_waived_by') or '').strip():
         # 0.6.2（外部评审 R11/F06）：同提交的**最新一条**评审定夺——旧实现只要
@@ -2134,7 +2409,7 @@ def cmd_merge(args, root, cfg):
     except ValueError:
         pass
     close_body = iss.body
-    if rel:
+    if rel and not v2:          # v2：账本唯一来源是主仓，正文就是 iss.body
         r_show = _git(rp, "show", f"{branch}:{rel}")
         if r_show.returncode == 0 and r_show.stdout.startswith(FM):
             try:
@@ -2188,20 +2463,56 @@ def cmd_merge(args, root, cfg):
     if cur != base:
         die(f"主仓当前在 {cur}，不是 {base}；切过去再合")
 
-    res = _git(rp, "merge", "--no-ff", branch, "-m", f"merge: {iss.id} {m.get('title', '')}".strip())
-    if res.returncode == 0:
+    merge_msg = f"merge: {iss.id} {m.get('title', '')}".strip()
+    if v2:
+        # 0.9.0：v2 账本单一来源——用 --no-commit 合，再把账本文件强制回主仓版（分支账本改动丢弃）
+        res = _git(rp, "merge", "--no-ff", "--no-commit", branch, "-m", merge_msg)
+        if res.returncode != 0:
+            conflicted = [
+                c.strip().strip('"')
+                for c in _git(rp, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                if c.strip()
+            ]
+            if not (rel_issue and conflicted == [rel_issue]):
+                _git(rp, "merge", "--abort")
+                print(res.stdout or "", res.stderr or "")
+                die(f"合并失败，冲突文件：{conflicted or '(未知)'}；代码冲突必须人工处理")
+            _git(rp, "checkout", "HEAD", "--", rel_issue)
+            _git(rp, "add", "--", rel_issue)
+            print(f"[ledger] {rel_issue} 冲突按主仓版本解决（ledger_model=2）")
+        if rel_issue:
+            btxt = _git(rp, "show", f"{branch}:{rel_issue}").stdout
+            htxt = _git(rp, "show", f"HEAD:{rel_issue}").stdout
+            if btxt and btxt != htxt:
+                dropped = root / ".wf" / "merge" / f"{iss.id}.dropped.md"
+                dropped.parent.mkdir(parents=True, exist_ok=True)
+                dropped.write_text(btxt, encoding="utf-8")
+                print(f"[ledger] 分支账本改动已丢弃（主仓为准）：原文件存 "
+                      f"{dropped.relative_to(root).as_posix()}")
+            _git(rp, "checkout", "HEAD", "--", rel_issue)
+            _git(rp, "add", "--", rel_issue)
+        rc = _git(rp, "commit", "-m", merge_msg)
+        if rc.returncode != 0:
+            _git(rp, "merge", "--abort")
+            die("合并提交失败：" + (rc.stderr or rc.stdout))
+        merged_ok = True
+    else:
+        res = _git(rp, "merge", "--no-ff", branch, "-m", merge_msg)
+        merged_ok = res.returncode == 0
+    if merged_ok:
         print(f"{iss.id} 已合并（{branch} → {base}）")
         # merge 回执（0.6.0）：finish 只认 wfk 留下的回执或人工合并签字，
         # 否则"手工 git merge + finish --merged"能把绕过合并闸的合并洗白（F-12 残留）。
         # 重读账本再写：合并刚把分支正文带进主仓，拿旧的 iss.body 存档会把工人正文打回占位符。
         fresh = Issue(iss.path)
         fresh.meta["merged_by"] = "wfk-merge"
+        fresh.meta["merged_actor"] = actor()
         fresh.meta["merge_receipt"] = f"wfk@{short_sha(rp)}"
         fresh.save()
         print(f"下一步：wfk finish {iss.id} --merged --cleanup")
         return 0
 
-    # 3) 自动解决：冲突只发生在账本文件时
+    # 3) 自动解决：冲突只发生在账本文件时（旧模型 ledger_model=1）
     conflicted = [
         c.strip().strip('"')
         for c in _git(rp, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
@@ -2217,6 +2528,7 @@ def cmd_merge(args, root, cfg):
     # merge 回执（同干净路径）：重读账本，别拿旧正文覆盖刚解完冲突的合并结果
     fresh = Issue(iss.path)
     fresh.meta["merged_by"] = "wfk-merge"
+    fresh.meta["merged_actor"] = actor()
     fresh.meta["merge_receipt"] = f"wfk@{short_sha(rp)}"
     fresh.save()
     print(f"下一步：wfk finish {iss.id} --merged --cleanup")
@@ -2329,7 +2641,7 @@ def cmd_stats(args, root, cfg):
     if since:
         issues = [i for i in issues if (i.meta.get("created") or "") >= since]
     total = len(issues)
-    kinds = {k: 0 for k in KINDS}
+    kinds = {k: 0 for k in kinds_of(cfg)}
     for i in issues:
         k = i.meta.get("kind") or "unclassified"
         kinds[k] = kinds.get(k, 0) + 1
@@ -2392,7 +2704,7 @@ def cmd_stats(args, root, cfg):
 
 
 def cmd_review(args, root, cfg):
-    """记录一次盲评结果（只改 review 字段，不翻状态、不影响门禁）。"""
+    """记录一次盲评结果。PASS 只记结论；BLOCK 把 in_review 打回 in_progress 并记一次回工。"""
     iss = load_issue_by_id(root, cfg, args.id)
     verdict = args.verdict.upper().strip()
     if verdict not in ("PASS", "BLOCK"):
@@ -2416,8 +2728,92 @@ def cmd_review(args, root, cfg):
     hist.append(entry)
     m["reviews"] = hist
     m["review"] = entry            # 兼容：stats / 旧账本仍读单值
+    if verdict == "BLOCK":
+        # 0.8.0：打回回路——BLOCK 不再只是记录，它把单子退回 in_progress 并记一次回工。
+        # 旧行为只写字段不翻状态：账本显示"待合并"、回工永远 0，两面都在骗人。
+        # 只对 in_review 生效（in_progress 上的 BLOCK 只是备注，不重复计回工）。
+        prev = m.get("status")
+        if prev == "in_review":
+            m["status"] = "in_progress"
+            m["rework"] = int(m.get("rework") or 0) + 1
+            rlog = list(m.get("rework_log") or [])
+            rlog.append(f"{date.today().isoformat()} review-BLOCK by {by} @{sha}: {note[:80]}")
+            m["rework_log"] = rlog
+            print(f"[rework] {iss.id} 第 {m['rework']} 次回工：in_review → in_progress（BLOCK {by}）")
+        else:
+            print(f"[warn] {iss.id} 状态是 {prev}：BLOCK 已记录，不翻状态")
     iss.save(meta=m)
     print(f"{iss.id} review = {entry}")
+    return 0
+
+
+NOTE_SECTIONS = ("决策记录", "验证证据")
+
+
+def cmd_note(args, root, cfg):
+    """0.9.0（ledger_model=2）：把正文两段写到**主仓账本**（账本唯一来源）。
+
+    旧模型下工人改的是分支里的账本 md，而门禁/合并读的是主仓副本——同一份状态两个
+    写者，merge 只能靠「front-matter 取主仓、正文取分支」的拼接语义兜底（授权字段
+    只写分支就会被连拦、cp 覆盖会清空字段）。v2 起写路径唯一 = 主仓，分支里的账本
+    改动在 merge 时被丢弃（留档 .wf/merge/<id>.dropped.md）。
+    """
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    sec = (args.section or "").strip()
+    if sec not in NOTE_SECTIONS:
+        die(f"--section 只能是 {' / '.join(NOTE_SECTIONS)}")
+    if m.get("status") not in ("in_progress", "in_review"):
+        die(f"{iss.id} 状态是 {m.get('status')}——只有 in_progress / in_review 的卡能写正文")
+    if not str(m.get("worktree") or "").strip():
+        die(f"{iss.id} 还没 start（没有 worktree/分支）——开工后再写正文")
+    text = ""
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8")
+    if args.text:
+        text = (text.rstrip() + "\n" + args.text) if text.strip() else args.text
+    if not text.strip():
+        die("--text 或 --file 至少给一个（内容不能为空）")
+    body = iss.body or ""
+    m2 = re.search(rf"^##\s+{re.escape(sec)}\s*$(.*?)(?=^##\s+|\Z)", body, re.M | re.S)
+    if not m2:
+        die(f"{iss.id} 正文里没有 '## {sec}' 段")
+    old = m2.group(1).strip()
+    content = (old + "\n" + text.strip()) if (args.append and old) else text.strip()
+    new_body = body[:m2.start(1)] + "\n" + content + "\n" + body[m2.end(1):]
+    iss.save(body=new_body)
+    print(f"{iss.id} 「{sec}」已写入主仓账本（{len(content)} 字）：{iss.path}")
+    if ledger_model_of(m) != 2:
+        print(f"[warn] 本卡 ledger_model={ledger_model_of(m)}（旧模型）：合并仍读分支账本正文——"
+              f"请照旧在分支卡里写这两段（0.9.0 起的卡才走本命令）")
+    return 0
+
+
+def cmd_review_pack(args, root, cfg):
+    """0.8.0：给盲评者一份"没读过决策记录"的包。
+
+    盲评的价值在于独立：把决策记录/验证证据喂进去，评审就变成复读。本命令只输出
+    任务卡头、去掉两段答案的正文、diff 统计与当前树的有效证据行。
+    """
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    keep = {k: m.get(k) for k in ("id", "title", "kind", "branch", "write_scope",
+                                  "verification", "not_covered", "expected_delta")
+            if m.get(k) not in (None, "", [])}
+    print(json.dumps(keep, ensure_ascii=False, indent=2))
+    body = iss.body or ""
+    for sec in ("决策记录", "验证证据"):
+        body = re.sub(rf"^##\s+{sec}\s*$.*?(?=^##\s+|\Z)", "", body, flags=re.M | re.S)
+    print("\n--- 正文（已去除 决策记录 / 验证证据）---")
+    print(body.strip())
+    rp = repo_path(root, cfg, m.get("repo", "main"))
+    branch = m.get("branch") or f"feat/{iss.id}"
+    base = default_branch(cfg, m.get("repo", "main"))
+    print("\n--- diff stat ---")
+    print(_git(rp, "diff", "--stat", f"{base}...{branch}").stdout.strip() or "(无 diff)")
+    print("\n--- 当前树证据 ---")
+    for e in gate_evidence(iss, tier="", sha=""):
+        print("  " + str(e))
     return 0
 
 
@@ -2481,6 +2877,553 @@ def cmd_drop(args, root, cfg):
     return 0
 
 
+# ────────────────────────── 1.0.0：编排 / 交接 / 审计 / 证据包 / 看板 ──────────────────────────
+
+def _issue_ready_for_merge(iss: "Issue", cfg: dict, root: Path) -> tuple[bool, list[str]]:
+    """只读重算一张 in_review 卡的完成矩阵（给 next / board 用）。"""
+    m = iss.meta
+    rp = repo_path(root, cfg, m.get("repo", "main"))
+    branch = m.get("branch") or f"feat/{iss.id}"
+    try:
+        head = branch_sha(rp, branch)
+        base = default_branch(cfg, m.get("repo", "main"))
+        changed = [l.strip() for l in _git(rp, "diff", "--name-only",
+                                           f"{base}...{branch}").stdout.splitlines() if l.strip()]
+        ok, missing, _waived = compute_readiness(
+            iss, cfg, head, tree_of(cfg, rp, head), cfgid=cfg_blob(rp), changed=changed)
+        return ok, missing
+    except SystemExit:
+        return False, ["无法计算矩阵（配置或分支问题）"]
+    except Exception as exc:  # noqa: BLE001
+        return False, [f"无法计算矩阵：{exc}"]
+
+
+def _next_buckets(root: Path, cfg: dict, issues: list["Issue"]) -> dict:
+    """1.0.0：可执行队列——把「现在能做什么」从 100 张卡里算出来。"""
+    status_of = {i.id: (i.meta.get("status") or "") for i in issues}
+    conflicts = find_conflicts(issues)
+    conflict_ids = {a for a, b, _ in conflicts} | {b for a, b, _ in conflicts}
+    b = {"merge": [], "review_pending": [], "start": [], "start_conflict": [],
+         "unblock": [], "approve": [], "active": []}
+    for i in sorted(issues, key=lambda x: x.id):
+        st = i.meta.get("status")
+        if st == "proposed":
+            b["approve"].append(i.id)
+        elif st == "approved":
+            deps = list(i.meta.get("blocked_by") or [])
+            deps_ok = all(status_of.get(x) in ("merged", "dropped") for x in deps)
+            (b["start"] if (deps_ok and i.id not in conflict_ids) else b["start_conflict"]).append(i.id)
+        elif st == "in_progress":
+            b["active"].append(i.id)
+        elif st == "in_review":
+            ok, missing = _issue_ready_for_merge(i, cfg, root)
+            if ok:
+                b["merge"].append(i.id)
+            else:
+                b["review_pending"].append({"id": i.id, "missing": missing})
+        elif st == "blocked":
+            deps = list(i.meta.get("blocked_by") or [])
+            if all(status_of.get(x) in ("merged", "dropped") for x in deps):
+                b["unblock"].append(i.id)
+    return b
+
+
+def cmd_next(args, root, cfg):
+    """1.0.0：下一步做什么——待合并 / 可开工 / 可解阻 / 待批准 / 待补门禁。"""
+    issues = load_issues(root, cfg)
+    b = _next_buckets(root, cfg, issues)
+    payload = {"project": cfg["project"], **b,
+               "conflicts": [f"{a}×{card_b}:{s}" for a, card_b, s in find_conflicts(issues)]}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    def _line(title, items, hint):
+        if not items:
+            return
+        print(f"{title} {len(items)}: {', '.join(items)}")
+        print(f"   {hint}")
+    print(f"# 下一步 · {cfg['project']}")
+    _line("① 合并就绪 (in_review+矩阵齐)", b["merge"], "wfk merge <id> → wfk finish <id> --merged --cleanup")
+    _line("② 可开工 (approved)", b["start"], "wfk start <id> --owner <你>")
+    _line("③ 可解阻 (blocked 依赖已清)", b["unblock"], "wfk unblock <id> → wfk start <id>")
+    _line("④ 待批准 (proposed)", b["approve"], "wfk approve <id>")
+    if b["review_pending"]:
+        print(f"⑤ 待补门禁 (in_review 但矩阵缺) {len(b['review_pending'])}:")
+        for r in b["review_pending"]:
+            print(f"   {r['id']}: {r['missing'][0] if r['missing'] else ''}")
+            print(f"      wfk gate {r['id']} status")
+    _line("⑥ 在跑 (in_progress)", b["active"], "看板：wfk gate <id> status")
+    if b["start_conflict"]:
+        print(f"! approved 但被阻塞/写冲突: {', '.join(b['start_conflict'])}")
+    if not any([b["merge"], b["start"], b["unblock"], b["approve"], b["active"]]):
+        print("（没有待办——账本干净）")
+    return 0
+
+
+def cmd_brief(args, root, cfg):
+    """1.0.0：一页交接包——派给工人/评审时直接拿它当代上下文。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    kind = m.get("kind") or "unclassified"
+    need = required_tiers_for(cfg, m)
+    lm = ledger_model_of(m)
+    related = []
+    for o in load_issues(root, cfg):
+        if o.id == iss.id or o.meta.get("status") != "merged":
+            continue
+        if (o.meta.get("kind") or "") == kind and scope_overlap(
+                m.get("write_scope", []), o.meta.get("write_scope", [])):
+            related.append(o)
+    related = related[-5:]
+    tiers_info = []
+    for tier in need:
+        steps = tier_steps(cfg, tier)
+        needs_doc = any("{doc}" in str(s.get("cmd", "")) for s in steps)
+        needs_tpl = any("{template}" in str(s.get("cmd", "")) for s in steps)
+        tiers_info.append({"tier": tier, "steps": [s.get("name") for s in steps],
+                           "needs_doc": needs_doc, "needs_template": needs_tpl})
+    if args.json:
+        print(json.dumps({
+            "id": iss.id, "title": m.get("title"), "status": m.get("status"),
+            "kind": kind, "owner": m.get("owner") or "", "branch": m.get("branch") or "",
+            "ledger_model": lm, "write_scope": m.get("write_scope") or [],
+            "verification": m.get("verification") or [], "not_covered": m.get("not_covered") or "",
+            "required_tiers": tiers_info, "related": [
+                {"id": o.id, "title": o.meta.get("title", ""),
+                 "merged_sha": o.meta.get("merged_sha", "")} for o in related],
+        }, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"# WFK BRIEF · {iss.id} · {m.get('title', '')}")
+    print(f"status={m.get('status')}  kind={kind}  owner={m.get('owner') or '-'}  "
+          f"branch={m.get('branch') or '-'}  ledger_model={lm}")
+    if m.get("moves_metric"):
+        print(f"moves_metric={m.get('moves_metric')}")
+    print("\n## 写作用域（只许改这些）")
+    for s in (m.get("write_scope") or []) or ["（未声明）"]:
+        print(f"- {s}")
+    print("\n## 验收断言")
+    for v in (m.get("verification") or []) or ["（未声明）"]:
+        print(f"- {v}")
+    print("\n## 本卡故意不验（not_covered）")
+    print(m.get("not_covered") or "（未填）")
+    print("\n## 红线")
+    print("- 只改 write_scope 内文件；tests/** 改动必须在卡里写 allow_test_changes + test_change_reason")
+    print("- 跑门禁前先 commit（工作区要干净）；证据绑 @HEAD + tree，补提交后重跑那层")
+    print("- 不 push 默认分支、不合并——合并走 wfk merge")
+    if lm == 2:
+        print(f"- 正文两段写主仓账本：wfk note {iss.id} --section 决策记录 --text \"…\""
+              f"（同理 验证证据）；不要手改分支里的账本 md")
+    else:
+        print(f"- 正文两段写分支账本 md 的「决策记录」「验证证据」段（本卡 ledger_model={lm}）")
+    print("\n## 门禁层与命令")
+    for ti in tiers_info:
+        flags = ""
+        if ti["needs_doc"]:
+            flags += " --doc <编译产物>"
+        if ti["needs_template"]:
+            flags += " --template <模板>"
+        print(f"- wfk gate {iss.id} {ti['tier']}{flags}    # 步骤: {', '.join(str(x) for x in ti['steps'])}")
+    print(f"- 矩阵/缺什么: wfk gate {iss.id} status")
+    print("\n## 同域历史（同 kind 且写作用域重叠的已合并卡）")
+    if related:
+        for o in related:
+            print(f"- {o.id} merged@{o.meta.get('merged_sha', '?')} · {o.meta.get('title', '')}")
+    else:
+        print("（无）")
+    return 0
+
+
+def cmd_audit(args, root, cfg):
+    """1.0.0：审计账本完整性 + 活跃卡证据健康度（退出码 0=PASS / 1=有 error）。"""
+    issues = load_issues(root, cfg)
+    problems: list[tuple[str, str, str]] = []
+    checked = 0
+    for i in issues:
+        m = i.meta
+        st = m.get("status")
+        if st in ("proposed", "approved", "dropped", "blocked"):
+            continue
+        checked += 1
+        if st in ("in_review", "merged"):
+            # merged 的历史欠账（早期账本没有 not_covered 规则）只告警不判错；
+            # in_review 的关闭检查是硬闸——现在就该齐。
+            lvl = "error" if st == "in_review" else "warn"
+            for p in validate_close(i):
+                problems.append((i.id, lvl, "关闭检查：" + p))
+        if st == "merged":
+            if not str(m.get("merged_sha") or "").strip():
+                problems.append((i.id, "error", "merged 但没有 merged_sha"))
+            if not (str(m.get("merge_receipt") or "").startswith("wfk@")
+                    or str(m.get("manual_merged_by") or "").strip()):
+                problems.append((i.id, "warn", "merged 但既无 wfk merge 回执也无 manual_merged_by"))
+        for e in (m.get("evidence") or []):
+            s = str(e)
+            if " PASS " not in s:
+                continue
+            ml = re.search(r"log=(\S+)", s)
+            if ml and not (root / ml.group(1)).is_file():
+                lvl = "error" if st in ("in_progress", "in_review") else "warn"
+                problems.append((i.id, lvl, f"证据日志不存在：{ml.group(1)}"))
+        if st == "in_review":
+            req_kinds = [str(k) for k in (policy_cfg(cfg).get("review_required_kinds") or [])]
+            if (m.get("kind") or "") in req_kinds:
+                try:
+                    head = branch_sha(repo_path(root, cfg, m.get("repo", "main")),
+                                      m.get("branch") or f"feat/{i.id}")
+                except SystemExit:
+                    head = ""
+                revs = list(m.get("reviews") or [])
+                if head and not any((f"@{head}" in str(x) and ":PASS" in str(x)) for x in revs):
+                    problems.append((i.id, "warn", f"in_review 缺 @{head} 的 PASS 盲评"))
+    errors = [p for p in problems if p[1] == "error"]
+    warns = [p for p in problems if p[1] == "warn"]
+    if args.json:
+        print(json.dumps({"project": cfg["project"], "checked": checked,
+                          "errors": [{"id": a, "msg": c} for a, _, c in errors],
+                          "warnings": [{"id": a, "msg": c} for a, _, c in warns]},
+                         ensure_ascii=False, indent=2, sort_keys=True))
+        return 1 if errors else 0
+    print(f"[audit] {cfg['project']}：检查 {checked} 张卡（in_progress/in_review/merged）")
+    for a, lv, c in problems:
+        print(f"  {lv.upper():<5} {a}  {c}")
+    print(f"audit: {len(errors)} error / {len(warns)} warn → {'FAIL' if errors else 'PASS'}")
+    return 1 if errors else 0
+
+
+def cmd_bundle(args, root, cfg):
+    """1.0.0：把一张卡的证据打成一个可移交的 zip（卡 + 日志 + verdict + 产物清单 + manifest）。"""
+    iss = load_issue_by_id(root, cfg, args.id)
+    m = iss.meta
+    out = Path(args.out) if args.out else (root / ".wf" / "bundles" / f"{iss.id}.zip")
+    if not out.is_absolute():
+        out = (root / out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    files: dict[str, bytes] = {iss.path.name: iss.path.read_bytes()}
+    for e in (m.get("evidence") or []):
+        s = str(e)
+        for tok in re.findall(r"(?:log|verdict|artman)=(\S+)", s):
+            fp = root / tok
+            if fp.is_file() and tok not in files:
+                try:
+                    files[tok] = fp.read_bytes()
+                except OSError:
+                    pass
+    manifest = {
+        "issue": iss.id, "title": m.get("title"), "status": m.get("status"),
+        "kind": m.get("kind"), "merged_sha": m.get("merged_sha", ""),
+        "wfk": __version__, "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "files": {k: {"size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
+                  for k, v in sorted(files.items())},
+    }
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for k, v in sorted(files.items()):
+            z.writestr(k, v)
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    sha = _file_sha256(out) or ""
+    print(f"bundle {out}  files={len(files)}  size={out.stat().st_size}B  sha256={sha[:16]}")
+    print(f"  manifest.json 里逐文件 sha256；可整包移交/归档。")
+    return 0
+
+
+def _collect_board_project(root: Path) -> dict:
+    """看板数据采集（只读）：一个项目 → 一组 JSON 可序列化的事实。"""
+    cfg = load_cfg(root)
+    issues = load_issues(root, cfg)
+    counts = {k: 0 for k in ("proposed", "approved", "in_progress", "in_review",
+                             "blocked", "merged", "dropped")}
+    kinds: dict[str, int] = {}
+    rows = []
+    walls = []
+    reworked = reviewed = 0
+    for i in sorted(issues, key=lambda x: x.id):
+        m = i.meta
+        st = m.get("status") or "?"
+        counts[st] = counts.get(st, 0) + 1
+        k = m.get("kind") or "unclassified"
+        kinds[k] = kinds.get(k, 0) + 1
+        if int(m.get("rework") or 0) > 0:
+            reworked += 1
+        if str(m.get("review") or "").strip():
+            reviewed += 1
+        if int(m.get("cost_wall_min") or 0) > 0:
+            walls.append(int(m["cost_wall_min"]))
+        need = required_tiers_for(cfg, m)
+        tiers_pass = []
+        for tier in need:
+            tkey = tier.replace(".", "_")
+            if any(" PASS " in str(e) for e in (m.get("evidence") or [])
+                   if str(e).startswith(f"G:{tkey}:")):
+                tiers_pass.append(tier)
+        rows.append({
+            "id": i.id, "title": m.get("title", ""), "kind": k, "status": st,
+            "owner": m.get("owner") or "", "created": str(m.get("created") or ""),
+            "updated": str(m.get("updated") or ""), "merged_sha": m.get("merged_sha") or "",
+            "rework": int(m.get("rework") or 0), "blocked_by": list(m.get("blocked_by") or []),
+            "tiers_need": need, "tiers_pass": tiers_pass,
+            "has_review": bool(str(m.get("review") or "").strip()),
+        })
+    total = len(issues)
+    merged = counts.get("merged", 0)
+
+    def pct(a, b):
+        return round(100.0 * a / b, 1) if b else 0.0
+
+    walls.sort()
+    b = _next_buckets(root, cfg, issues)
+    alerts = []
+    for a, c, s in find_conflicts(issues):
+        alerts.append(f"写作用域冲突：{a} × {c}（{s}）")
+    aging = policy_cfg(cfg).get("aging") or {}
+    try:
+        prop_d = int(aging.get("proposed_days", 30))
+        prog_d = int(aging.get("in_progress_days", 14))
+    except (TypeError, ValueError):
+        prop_d, prog_d = 30, 14
+    today = date.today()
+
+    def _days(s):
+        try:
+            return (today - date.fromisoformat(str(s)[:10])).days
+        except Exception:  # noqa: BLE001
+            return 0
+    for r in rows:
+        if r["status"] == "proposed" and _days(r["created"]) > prop_d:
+            alerts.append(f"{r['id']} proposed 已 {_days(r['created'])} 天未裁决")
+        if r["status"] == "in_progress" and _days(r["updated"]) > prog_d:
+            alerts.append(f"{r['id']} in_progress 已 {_days(r['updated'])} 天无进展")
+    return {
+        "name": cfg["project"], "label": cfg.get("label") or cfg["project"],
+        "root": str(root),
+        "counts": {"total": total, **counts},
+        "metrics": {
+            "merged_pct": pct(merged, total),
+            "rework_rate_pct": pct(reworked, total),
+            "review_rate_pct": pct(reviewed, total),
+            "median_wall_min": walls[len(walls) // 2] if walls else 0,
+            "kinds": dict(sorted(kinds.items())),
+        },
+        "next": b, "alerts": alerts, "issues": rows,
+    }
+
+
+_BOARD_HTML = r"""<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>WFK · Workflow Control</title>
+<style>
+:root{
+  --bg:#0E1421; --panel:#131B2B; --raise:#172236; --line:#1F2E47;
+  --ink:#E6EDF7; --mute:#8CA0B8; --dim:#5B6E88;
+  --teal:#2FD4C4; --red:#FB0F43; --amber:#F5A524; --violet:#8B7CF6;
+}
+*{box-sizing:border-box;border-radius:0}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);overflow-x:hidden;
+  font-family:"Inter","Segoe UI",system-ui,"Microsoft YaHei",sans-serif;font-size:13px}
+body{background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);
+  background-size:48px 48px;background-attachment:fixed}
+.mono{font-family:"Cascadia Mono","JetBrains Mono",Consolas,monospace;font-variant-numeric:tabular-nums}
+header{display:flex;align-items:center;gap:16px 24px;flex-wrap:wrap;padding:14px 24px;border-bottom:1px solid var(--line);background:rgba(14,20,33,.92);position:sticky;top:0;z-index:5}
+.brand{font-family:"Cascadia Mono",Consolas,monospace;font-weight:700;letter-spacing:.14em;font-size:14px}
+.brand b{color:var(--teal)}
+.sub{color:var(--dim);font-size:11px;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap;font-family:"Cascadia Mono",Consolas,monospace}
+.tabs{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap}
+.tab{padding:6px 12px;border:1px solid var(--line);background:var(--panel);color:var(--mute);cursor:pointer;font-family:inherit;font-size:12px;white-space:nowrap}
+.tab.on{border-color:var(--teal);color:var(--teal);background:rgba(47,212,196,.08)}
+.search{padding:6px 10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);width:220px;font-family:inherit}
+main{padding:20px 24px 48px;max-width:1760px;margin:0 auto}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);margin-bottom:18px}
+@media(min-width:1400px){.kpis{grid-template-columns:repeat(8,minmax(0,1fr))}}
+.kpi{background:var(--panel);padding:12px 14px;min-width:0}
+.kpi .k{font-size:10px;letter-spacing:.1em;color:var(--dim);text-transform:uppercase;font-family:"Cascadia Mono",Consolas,monospace}
+.kpi .v{font-size:24px;font-weight:600;margin-top:4px;font-family:"Cascadia Mono",Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v small{font-size:11px;color:var(--mute);font-weight:400;letter-spacing:0}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}
+@media(max-width:1100px){.grid{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);margin-bottom:16px}
+.card h2{margin:0;padding:10px 14px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mute);border-bottom:1px solid var(--line);font-weight:600;display:flex;justify-content:space-between;gap:8px;align-items:center}
+.card h2 span{color:var(--dim);font-weight:400;letter-spacing:.02em;text-transform:none;font-family:"Cascadia Mono",Consolas,monospace}
+.card .body{padding:6px 0}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);font-weight:500;padding:8px 14px;border-bottom:1px solid var(--line);font-family:"Cascadia Mono",Consolas,monospace}
+td{padding:7px 14px;border-bottom:1px solid rgba(31,46,71,.55);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:rgba(47,212,196,.035)}
+.id{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;color:var(--teal);white-space:nowrap}
+.ttl{max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ttl.two{white-space:normal;max-width:560px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.muted{color:var(--mute)}
+.dim{color:var(--dim)}
+.chip{display:inline-block;padding:1px 6px;font-size:10px;letter-spacing:.05em;font-family:"Cascadia Mono",Consolas,monospace;border:1px solid var(--line);color:#7286A0;margin-right:4px}
+.chip.ok{border-color:rgba(47,212,196,.45);color:var(--teal);background:rgba(47,212,196,.07)}
+.chip.bad{border-color:rgba(251,15,67,.4);color:var(--red)}
+.chip.waive{border-style:dashed;opacity:.75}
+.st{display:inline-block;font-size:10px;padding:2px 6px;letter-spacing:.06em;text-transform:uppercase;font-family:"Cascadia Mono",Consolas,monospace;border:1px solid var(--line)}
+.st.proposed{color:var(--amber);border-color:rgba(245,165,36,.35)}
+.st.approved{color:var(--violet);border-color:rgba(139,124,246,.35)}
+.st.in_progress{color:var(--teal);border-color:rgba(47,212,196,.35)}
+.st.in_review{color:#5AA7FF;border-color:rgba(90,167,255,.35)}
+.st.blocked{color:var(--red);border-color:rgba(251,15,67,.35)}
+.st.merged{color:var(--mute);border-color:var(--line)}
+.st.dropped{color:var(--dim);border-color:var(--line);text-decoration:line-through}
+.alerts{list-style:none;margin:0;padding:6px 14px}
+.alerts li{padding:6px 0;border-bottom:1px dashed rgba(31,46,71,.7);color:var(--amber);font-size:12px}
+.alerts li:last-child{border-bottom:none}
+.alerts li.err{color:var(--red)}
+.next-list{list-style:none;margin:0;padding:4px 14px}
+.next-list li{padding:7px 0;border-bottom:1px solid rgba(31,46,71,.55);display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.next-list li:last-child{border-bottom:none}
+.next-list .n{font-size:10px;color:var(--dim);width:56px;flex:none;text-transform:uppercase;letter-spacing:.06em}
+.bar{display:flex;align-items:center;gap:8px;padding:4px 14px;font-size:11px}
+.bar .nm{width:100px;color:var(--mute);font-family:"Cascadia Mono",Consolas,monospace;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar .tr{flex:1;height:8px;background:var(--raise);position:relative;outline:1px solid rgba(47,212,196,.08)}
+.bar .fl{height:100%;background:var(--teal)}
+.bar .fl.warn{background:var(--amber)}
+.bar .ct{width:64px;text-align:right;color:var(--ink);font-family:"Cascadia Mono",Consolas,monospace;font-size:11px}
+.small{font-size:11px;color:var(--dim)}
+.empty{padding:10px 14px;color:var(--dim);font-size:12px}
+.tab .cnt{color:var(--dim);font-size:11px;margin-left:6px}
+.kpi .v.teal{color:var(--teal)} .kpi .v.red{color:var(--red)} .kpi .v.amber{color:var(--amber)}
+.legend{display:flex;gap:14px;align-items:center;font-size:11px;color:var(--dim);font-family:"Cascadia Mono",Consolas,monospace}
+footer{padding:14px 24px;color:var(--dim);border-top:1px solid var(--line);font-size:11px;font-family:"Cascadia Mono",Consolas,monospace;display:flex;gap:24px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">WFK<b>//</b>CONTROL</div>
+  <div class="sub" id="meta"></div>
+  <div class="tabs" id="tabs"></div>
+  <input class="search" id="q" placeholder="过滤 ID / 标题 / kind…"/>
+</header>
+<main id="main"></main>
+<footer><span id="foot1"></span><span>数据源：各项目 docs/issues/*.md（只读生成）</span><span class="legend"><span class="chip ok">g</span> 步骤 PASS</span><span class="legend"><span class="chip">g</span> 未过/无证据</span></footer>
+<script id="wfk-data" type="application/json">__WFK_DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById('wfk-data').textContent);
+document.getElementById('meta').textContent = 'generated ' + D.generated_at + ' · wfk ' + D.wfk;
+document.getElementById('foot1').textContent = 'projects: ' + D.projects.map(p=>p.name).join(' / ');
+let cur = D.projects.length ? 0 : -1;
+const q = document.getElementById('q');
+const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function tabRender(){
+  const el = document.getElementById('tabs');
+  el.innerHTML = D.projects.map((p,i)=>`<button class="tab ${i===cur?'on':''}" data-i="${i}">${esc(p.label)}<span class="cnt">${p.counts.total}</span></button>`).join('');
+  el.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{cur=+b.dataset.i; render();});
+}
+function chips(row){
+  return row.tiers_need.map(t=>`<span class="chip ${row.tiers_pass.includes(t)?'ok':''}">${esc(t)}</span>`).join('');
+}
+function statusChip(s){return `<span class="st ${esc(s)}">${esc(s)}</span>`}
+function render(){
+  if(cur<0){document.getElementById('main').innerHTML='<div class="empty">没有项目</div>';return;}
+  const p = D.projects[cur];
+  const f = q.value.trim().toLowerCase();
+  const match = r => !f || (r.id+' '+r.title+' '+r.kind+' '+r.status).toLowerCase().includes(f);
+  const c = p.counts, mt = p.metrics;
+  const kpi = (k,v,sub,cls)=>`<div class="kpi"><div class="k">${k}</div><div class="v ${cls||''}">${v}${sub?` <small>${sub}</small>`:''}</div></div>`;
+  const inflight = (c.in_progress||0)+(c.in_review||0);
+  const kpis = `<div class="kpis">
+    ${kpi('TOTAL', c.total)}
+    ${kpi('MERGED', c.merged, mt.merged_pct+'%')}
+    ${kpi('IN FLIGHT', inflight, 'prog '+c.in_progress+' · rev '+c.in_review, inflight?'teal':'')}
+    ${kpi('AWAITING', (c.proposed||0)+(c.approved||0), 'prop '+c.proposed+' · appr '+c.approved, (c.proposed||0)+(c.approved||0)?'amber':'')}
+    ${kpi('BLOCKED', c.blocked, null, c.blocked?'red':'')}
+    ${kpi('REWORK', mt.rework_rate_pct+'%')}
+    ${kpi('REVIEWED', mt.review_rate_pct+'%')}
+    ${kpi('MEDIAN WALL', mt.median_wall_min, 'min')}
+  </div>`;
+  const nx = p.next;
+  const nextItems = [];
+  nx.merge.forEach(id=>nextItems.push(['merge', id, 'wfk merge → finish']));
+  nx.start.forEach(id=>nextItems.push(['start', id, 'wfk start']));
+  nx.unblock.forEach(id=>nextItems.push(['unblock', id, 'wfk unblock']));
+  nx.approve.forEach(id=>nextItems.push(['approve', id, 'wfk approve']));
+  (nx.review_pending||[]).forEach(r=>nextItems.push(['gates', r.id, (r.missing&&r.missing[0])||'']));
+  const nextHtml = nextItems.length ? `<ul class="next-list">${nextItems.map(x=>`<li><span class="n">${esc(x[0])}</span><span class="id">${esc(x[1])}</span><span class="muted">${esc(x[2])}</span></li>`).join('')}</ul>` : `<div class="empty">系统健康 · 没有待办</div>`;
+  const active = p.issues.filter(r=>['in_progress','in_review','approved','blocked','proposed'].includes(r.status) && match(r)).reverse();
+  const hasRw = active.some(r=>r.rework>0);
+  const activeHtml = active.length ? `<table><thead><tr><th>ID</th><th>状态</th><th>kind</th><th>标题</th><th>门禁</th><th>owner</th>${hasRw?'<th>rework</th>':''}</tr></thead><tbody>${active.map(r=>`<tr><td class="id">${esc(r.id)}</td><td>${statusChip(r.status)}</td><td class="muted">${esc(r.kind)}</td><td class="ttl two">${esc(r.title)}</td><td>${chips(r)}</td><td class="muted">${esc(r.owner)}</td>${hasRw?`<td class="mono">${r.rework||''}</td>`:''}</tr>`).join('')}</tbody></table>` : `<div class="empty">系统健康 · 没有活跃卡</div>`;
+  const merged = p.issues.filter(r=>r.status==='merged' && match(r)).slice(-16).reverse();
+  const mergedHtml = merged.length ? `<table><thead><tr><th>ID</th><th>kind</th><th>标题</th><th>门禁</th><th>sha</th></tr></thead><tbody>${merged.map(r=>`<tr><td class="id">${esc(r.id)}</td><td class="muted">${esc(r.kind)}</td><td class="ttl">${esc(r.title)}</td><td>${chips(r)}</td><td class="mono dim">${esc(r.merged_sha)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">没有已合并卡</div>`;
+  const kinds = Object.entries(mt.kinds||{}).sort((a,b)=>b[1]-a[1]);
+  const kindHtml = kinds.length ? kinds.map(([k,v])=>{const w=c.total?Math.round(100*v/c.total):0;const warn=(k==='unclassified'&&v>0);return `<div class="bar"><span class="nm">${esc(k)}</span><span class="tr"><span class="fl ${warn?'warn':''}" style="width:${w}%"></span></span><span class="ct">${v} · ${Math.round(100*v/(c.total||1))}%</span></div>`}).join('') : '<div class="empty">—</div>';
+  const alerts = (p.alerts||[]);
+  const alertsHtml = alerts.length ? `<ul class="alerts">${alerts.map(a=>`<li class="${/冲突|error/i.test(a)?'err':''}">${esc(a)}</li>`).join('')}</ul>` : `<div class="empty">系统健康 · 无警报</div>`;
+  document.getElementById('main').innerHTML = `${kpis}
+    <div class="grid">
+      <div>
+        <div class="card"><h2>ACTION QUEUE <span>${nextItems.length} 项</span></h2>${nextHtml}</div>
+        <div class="card"><h2>ACTIVE PIPELINE <span>${active.length} 张</span></h2>${activeHtml}</div>
+        <div class="card"><h2>RECENT MERGED <span>最近 ${merged.length} 张</span></h2>${mergedHtml}</div>
+      </div>
+      <div>
+        <div class="card"><h2>ALERTS <span>${alerts.length}</span></h2>${alertsHtml}</div>
+        <div class="card"><h2>KINDS <span>${c.total} 张</span></h2><div class="body">${kindHtml}</div></div>
+        <div class="card"><h2>PROJECT</h2><div class="body"><div style="padding:8px 14px" class="small"><div class="dim mono" style="font-size:10px;letter-spacing:.08em">ROOT</div><div style="overflow-wrap:anywhere">${esc(p.root)}</div></div></div></div>
+      </div>
+    </div>`;
+}
+q.addEventListener('input', render);
+if(location.hash){const h=+location.hash.slice(1); if(h>=0&&h<D.projects.length) cur=h;}
+tabRender(); render();
+</script>
+</body>
+</html>
+"""
+
+
+def _write_board(projects: list[dict], out_path: Path) -> Path:
+    payload = {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "wfk": __version__, "projects": projects}
+    data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    html = _BOARD_HTML.replace("__WFK_DATA__", data)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html, encoding="utf-8")
+    return out_path
+
+
+def cmd_board(args, root, cfg):
+    """1.0.0：静态看板——单项目或 `--registry` 多项目，输出单文件 HTML（离线可开）。"""
+    projects: list[dict] = []
+    reg = getattr(args, "registry", None)
+    if reg:
+        rp = Path(reg)
+        if not rp.is_absolute():
+            rp = (root / rp) if (root / rp).is_file() else Path.cwd() / rp
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            die(f"注册表读取失败：{rp}（{exc}）")
+        for ent in data.get("projects") or []:
+            proot = Path(ent.get("root", ""))
+            if not (proot / CFG_FILE).is_file():
+                print(f"[board] skip {ent.get('name')}：{proot} 没有 workflow.toml")
+                continue
+            try:
+                pj = _collect_board_project(proot)
+                pj["label"] = ent.get("label") or pj["name"]
+                projects.append(pj)
+            except SystemExit as exc:
+                print(f"[board] skip {ent.get('name')}：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[board] skip {ent.get('name')}：{exc}")
+    else:
+        projects.append(_collect_board_project(root))
+    out = Path(args.out) if args.out else (root / ".wf" / "board" / "index.html")
+    if not out.is_absolute():
+        out = root / out
+    _write_board(projects, out)
+    print(f"[board] {len(projects)} 个项目 → {out}")
+    if args.open:
+        try:
+            os.startfile(str(out))  # type: ignore[attr-defined]
+        except Exception:
+            import webbrowser
+            webbrowser.open(out.as_uri())
+    return 0
+
+
 def cmd_selftest(args, root=None, cfg=None) -> int:
     """跑 kit 自带测试（不依赖任何项目配置）。"""
     tdir = Path(__file__).resolve().parent / "tests"
@@ -2511,7 +3454,7 @@ def main(argv=None):
     p.add_argument("--scope", action="append", help="写作用域，可多次")
     p.add_argument("--blocked-by", action="append")
     p.add_argument("--verify", action="append", help="验收断言，可多次（必须 A<n>: <命令> 或 MANUAL: by= how=）")
-    p.add_argument("--kind", choices=KINDS, help="engine=改产品 / measure=修尺子 / process=改流程 / hygiene=清理")
+    p.add_argument("--kind", help="engine=改产品 / measure=修尺子 / process=改流程 / hygiene=清理（新种类在 [policy].kinds 声明）")
     p.add_argument("--moves-metric", help="engine 类必填：这条改动想让哪个指标动")
     p.add_argument("--budget", type=int, default=300000)
     p.set_defaults(fn=cmd_new)
@@ -2560,18 +3503,54 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_stats)
 
+    p = sub.add_parser("next", help="下一步做什么：合并就绪/可开工/可解阻/待批准/待补门禁")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_next)
+
+    p = sub.add_parser("brief", help="一页交接包（卡+门禁命令+红线+同域历史）")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_brief)
+
+    p = sub.add_parser("audit", help="审计账本完整性与活跃卡证据健康度（退出码 0/1）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_audit)
+
+    p = sub.add_parser("bundle", help="把一张卡的证据打成交接 zip（卡+日志+verdict+产物清单）")
+    p.add_argument("id")
+    p.add_argument("-o", "--out", help="输出 zip 路径（默认 .wf/bundles/<id>.zip）")
+    p.set_defaults(fn=cmd_bundle)
+
+    p = sub.add_parser("board", help="生成静态看板 HTML（单项目 / --registry 多项目）")
+    p.add_argument("-o", "--out", help="输出路径（默认 .wf/board/index.html）")
+    p.add_argument("--registry", help="多项目注册表 JSON（[{name,label,root}]）")
+    p.add_argument("--open", action="store_true", help="生成后用系统浏览器打开")
+    p.set_defaults(fn=cmd_board)
+
     p = sub.add_parser("recover", help="摆回即红残留标记：预览（默认）/ --force 强制还原")
     p.add_argument("--force", action="store_true",
                    help="按标记路径 git checkout HEAD（丢弃当前改动，用户已确认）")
     p.set_defaults(fn=cmd_recover)
 
-    p = sub.add_parser("review", help="记录一次盲评结果（不翻状态）")
+    p = sub.add_parser("review", help="记录盲评结果（PASS 只记录；BLOCK 退回 in_progress 并 rework+1）")
     p.add_argument("id")
     p.add_argument("--verdict", required=True, help="PASS 或 BLOCK")
     p.add_argument("--by", required=True, help="评审者标识（模型名或人名）")
     p.add_argument("--note", help="理由（BLOCK 必填，>=10 字）")
     p.add_argument("--sha", help="评的是哪个提交（留空取分支 HEAD）")
     p.set_defaults(fn=cmd_review)
+
+    p = sub.add_parser("note", help="写主仓账本正文段（0.9.0 单一来源：决策记录/验证证据）")
+    p.add_argument("id")
+    p.add_argument("--section", required=True, help="决策记录 / 验证证据")
+    p.add_argument("--text", help="内容（可与 --file 并给）")
+    p.add_argument("--file", help="从文件读内容（UTF-8）")
+    p.add_argument("--append", action="store_true", help="追加到该段末尾而不是整段替换")
+    p.set_defaults(fn=cmd_note)
+
+    p = sub.add_parser("review-pack", help="输出盲评包（去掉决策记录/验证证据）")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_review_pack)
 
     p = sub.add_parser("block", help="阻塞 issue（blocked_by 会被 unblock/start 检查）")
     p.add_argument("id")
@@ -2609,6 +3588,9 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="已有 workflow.toml 时仍重铺（只重写 cfg，账本不动）")
     p.add_argument("--prefix", help="覆盖自动推导的 id 前缀（如 WFK）")
     p.add_argument("--branch", help="覆盖自动侦测的默认分支")
+    p.add_argument("--profile", default="software",
+                   choices=["software", "video", "game"],
+                   help="领域包：software(默认) / video(HyperFrames) / game(Godot)")
     p.set_defaults(fn=lambda *a, **k: 0)
 
     args = ap.parse_args(argv)
@@ -2618,14 +3600,16 @@ def main(argv=None):
         from wfk_init import scaffold
         return scaffold(Path.cwd(), force=args.force,
                         branch=getattr(args, "branch", None),
-                        prefix=getattr(args, "prefix", None))
+                        prefix=getattr(args, "prefix", None),
+                        profile=getattr(args, "profile", None) or "software")
     root = Path(args.root).resolve() if args.root else find_root(Path.cwd())
     cfg = load_cfg(root)
     if args.cmd == "recover":
         # 显式恢复命令自带安全闸（--force 才动文件），不走自动恢复。
         return cmd_recover(args, root, cfg)
     # 0.6.2（外部评审 R16）：只读命令绝不触发恢复——查询不能 checkout 掉工作区。
-    read_only = args.cmd in ("list", "scan", "stats") or (
+    read_only = args.cmd in ("list", "scan", "stats", "next", "brief", "audit",
+                             "board", "bundle") or (
         args.cmd == "gate" and str(getattr(args, "tier", "") or "").lower() == "status")
     recover_inflight_mutation(root, read_only=read_only)
     return args.fn(args, root, cfg)

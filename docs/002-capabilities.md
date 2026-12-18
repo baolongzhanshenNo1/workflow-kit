@@ -17,13 +17,23 @@
 | merge 回执 / 盲评时效 | **enforced** | `merge_receipt` 落账；盲评只对绑定提交有效，分支动了必须重评或用户豁免 |
 | `[metrics]` 指标白名单 | **enforced** | `moves_metric` 必须是声明过的指标 |
 | 锁 | **enforced** | OS 互斥原语：同资源双持在原语层不可能，进程死自动释放 |
-| 端口 / 跨仓 / POSIX | **未实现** | 端口只打印提示；跨仓拆串行 issue；POSIX 无测试基质 |
+| 步骤 `port` 探活 | **enforced** | `[[gate.….steps]]` 写 `port = N`：开跑前 socket 探活，被占即失败（快速失败；不对 `start` 硬拦） |
+| 跨仓 / POSIX | **未实现** | 跨仓拆串行 issue；POSIX 无测试基质 |
 
 | 断言正文质量（恒真/空体 lint，approve + merge 双拦） | **enforced** | `A1: true` / `A1: node` 形状的装饰断言红；merge 侧重跑 approve 同款校验，approve 后降级改卡到此为止 |
 | `not_covered` 盲区声明 | **enforced** | 本卡故意不验什么——approve 展示、merge/finish 拦空值与「（…）」占位 |
 | g2 块阈值基线证据对 | **enforced** | `min*/max*` 阈值（含 per-shot 后缀 `minFocusColors@1`）必配 `baseline.<键>` + `baseline_source`；机器化走 `wfk calibrate`（`C:` CALIB 证据行，合并闸复核基线测在分支基树） |
 | `{doc}` 自解析 | **enforced** | 步骤命令缺 `--doc` 时自动用账本卡自身；g2 层卡无 ```g2 块 = 明确红，不是 skip |
 | `[[tests.aux]]` 辅助文件冒烟 | **enforced** | aux 命中文件不触发全量回退；改动全为 aux 且配了 tests 只跑冒烟；未配仍全量（安全默认） |
+| 盲评进状态机 | **enforced** | `review_required_kinds` 命中的卡合并前须 @HEAD 的 PASS 回执；`wfk review BLOCK` 把 `in_review` 退回 `in_progress` + `rework+1` / `rework_log`；盲评包走 `wfk review-pack` |
+| kind 配置化 / 卡级门禁层 | **enforced** | `[policy].kinds` 声明新 kind；`gate_tiers` 与 kind 默认不同须用户签 `tiers_approved_by`，同值不算覆盖 |
+| 老化巡检 | **enforced** | `wfk scan` 文本输出按 `[policy].aging` 报超期 proposed / 停摆 in_progress / 可解阻 blocked；`--json` 保持 clock-free |
+| 账本单一来源（0.9.0） | **enforced** | `ledger_model=2` 卡：`wfk note` 写主仓正文；`merge` v2 以主仓为准（账本-only 冲突取主仓、分支账本丢弃留档 `.wf/merge/<id>.dropped.md`、关闭检查读主仓正文）；旧卡照旧 |
+| 结构化裁决 `$WFK_VERDICT`（1.0.0） | **enforced** | 步骤写 `{ok,message,metrics}`；`ok:false` 能否决退出码 0；证据带 `verdict=` 指针 |
+| 产物清单 `outputs`（1.0.0） | **enforced** | 步骤通过后收集产物 sha256/字节数写 `.wf/artifacts/…json`；证据带 `art=/artsha=/artman=`；声明了 0 匹配 = FAIL |
+| 层内并行 / `ok_exit` / 工具链指纹（1.0.0） | **enforced** | `[gate.<tier>] parallel` 并发执行；`ok_exit` 在 gate 生效；`[gate] env_fingerprint` → 证据 `env=` |
+| 领域包（1.0.0） | **enforced** | `wfk init --profile video\|game` 铺 packs/：video=HyperFrames 合同/渲染/媒体断言/抽帧；game=Godot 工程加载/headless 逻辑测试/真机试玩录像 |
+| 编排与交接（1.0.0） | **enforced** | `wfk next` 队列、`wfk brief` 交接包、`wfk audit` 健康审计（退出码 0/1）、`wfk bundle` 证据 zip、`wfk board` 静态看板 |
 
 ## g2 卡块语法（规范，harness 作者照此实现）
 

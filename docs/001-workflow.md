@@ -11,7 +11,8 @@ wfk start <ID>            ← 切 feat/<ID> 分支 + 建 worktree
    ↓ in_progress
 wfk gate <ID> g0 → g1 → g1.5 → [g2] → [g2.5]     ← 按层门禁，证据落卡
    ↓ in_review（完成矩阵算出，不由人嘴说）
-wfk merge <ID>            ← 合并闸：按分支 HEAD 重算矩阵 + 配置漂移签字
+wfk note <ID> --section 决策记录 --text "…"   ← 正文两段写主仓账本（0.9.0；ledger_model=2 的卡）
+wfk merge <ID>            ← 合并闸：按分支 HEAD 重算矩阵 + 配置漂移签字（v2 账本以主仓为准）
    ↓ merged
 wfk finish <ID> --merged --cleanup              ← 关闭检查 + 清理 + cost 回填
 ```
@@ -44,6 +45,13 @@ G:<tier>:<step> PASS <dur>s clean=yes @<短 sha> tree=<树 sha> cfg=<配置 blob
 
 ## 运转细节
 
-- **串行锁**：`<repo>/.wf/locks/<resource>.lock`，OS 互斥原语，进程死自动释放；取不到锁不许等。
+- **串行锁**：`<repo>/.wf/locks/<resource>.mutex`，OS 互斥原语，进程死自动释放；取不到锁不许等。
 - **worktree 运行时数据**：`[worktree] links = ["output"]` 给每棵 worktree 建 junction 指回主仓的 gitignored 目录（几千个样张不复制）。
 - **全量在哪跑**：默认 worktree；`[gate] full_suite_in = "main"` 只在分支已合入后生效，否则等于拿主仓旧代码跑绿。
+
+## 1.0.0：步骤可以「说结论」、交产物、并发跑
+
+- 步骤写 `$WFK_VERDICT`（`{ok, message, metrics}`）——门禁不再只看退出码；`ok:false` 能否决退出码 0 的假绿。
+- 步骤声明 `outputs = [...]` 交产物清单（sha256/字节数）；声明了没产出 = FAIL。
+- `[gate.<tier>] parallel = true` 同层并发；`[gate] env_fingerprint` 给证据加工具链指纹 `env=`。
+- 领域包：`wfk init --profile video|game`（见 006）；看板 `wfk board`、交接 `wfk brief`、队列 `wfk next`、审计 `wfk audit`、证据包 `wfk bundle`。

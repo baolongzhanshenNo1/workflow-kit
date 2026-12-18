@@ -1,0 +1,55 @@
+# {{project}} —— wfk 实例档案（`wfk init --profile game` 生成；之后只放项目差异）
+# 协议：{{issue_dir}}/README.md　串行资源：docs/LOCKS.md　工人红线：AGENTS.md
+
+project = "{{project}}"
+id_prefix = "{{PREFIX}}"
+issue_dir = "{{issue_dir}}"
+
+[repos]
+main = { path = ".", default_branch = "{{branch}}" }
+
+[worktree]
+root = "{{wtroot}}"
+
+[tests]
+default = "tests"
+
+[gate]
+# 证据带 env= 工具链指纹：Godot 版本变化 = 换尺子
+env_fingerprint = ["{py} tools/wf_game_gate.py version"]
+
+# 门禁 G0：工程加载检查（headless 跑几帧 + 输出里不许有 SCRIPT ERROR / Parse Error）
+[[gate.g0.steps]]
+name = "project-check"
+cmd = "{py} tools/wf_game_gate.py project-check"
+timeout = 180
+
+# 门禁 G1：headless 逻辑测试（必须真跑出 TEST 行，防空跑假绿）
+[[gate.g1.steps]]
+name = "logic-test"
+cmd = "{py} tools/wf_game_gate.py logic-test --script res://tests/test_runner.gd"
+timeout = 180
+
+# 门禁 G2：真机（窗口）试玩录像 + 画面断言（非黑帧 / 会动 / 分辨率对）
+# 会闪一个窗口；用 serial 锁保证同一时刻只有一个真机试玩。
+[[gate.g2.steps]]
+name = "playtest-capture"
+cmd = "{py} tools/wf_game_gate.py playtest --out out/playtest --frames 45 --width 960 --height 540 --fps 30"
+timeout = 300
+serial = "godot-window"
+outputs = ["out/playtest/cap.avi"]
+
+[policy]
+require_executable_assertions = true
+require_kind = true
+visual_required_for = []
+required_tiers = { default = ["g0", "g1"], engine = ["g2"] }
+review_required_kinds = ["engine"]
+kinds = ["engine", "measure", "process", "hygiene", "unclassified", "release"]
+aging = { proposed_days = 14, in_progress_days = 7 }
+ledger_model = 2
+
+[metrics]
+"game.logic_tests" = "headless 逻辑测试通过数"
+"game.playtest_motion" = "试玩录像帧间运动量（防静止假画面）"
+"game.render_ok" = "真机试玩渲染通过"

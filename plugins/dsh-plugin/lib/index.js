@@ -29,6 +29,7 @@ Rules:
 3. Merge only through gates: g0 syntax, g1 path-selected tests, g1.5 revert-must-red (revert the card's changes and the selected tests must fail — still-green means the guard is void), g2 real-machine vision, g2.5 corpus check. Every passing layer leaves evidence bound to the commit fingerprint.
 4. Saying "done" is not done. The completion matrix decides: wfk gate <ID> status all-green plus wfk merge <ID> — otherwise the work is not finished, no matter how confident you are.
 5. The ledger is the truth. Read docs/issues/ first; any session can take over with wfk list.
+6. Hand-off: `wfk brief <ID>` gives you the whole assignment (scope, gates, red lines, related history). Close the card with `wfk note <ID> --section 决策记录|验证证据 --text "..."` (it writes the main ledger; never hand-edit the branch ledger file when ledger_model=2).
 
 Activation: if the working repository has docs/issues/README.md (the wfk protocol), the rules above apply. If it does not, propose wfk init once and let the user decide — never force it.
 

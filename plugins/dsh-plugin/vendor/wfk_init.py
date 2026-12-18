@@ -103,11 +103,13 @@ ISSUE_README = """\
 
 - 每个 issue 一张卡：`<PREFIX>-<编号>-<slug>.md`，TOML front-matter + 正文（可 diff/可 grep）。
 - 生命周期：`wfk new`（proposed）→ `approve`（断言逐条校验）→ `start`（建 worktree+分支，in_progress）
-  → `gate g0/g1/...`（证据绑定 HEAD+树）→ `merge`（读分支卡关账段）→ `finish --merged --cleanup`。
-- 关账段（决策记录/验证证据）**双仓都要写**；merge 读的是分支卡。
+  → `gate g0/g1/...`（证据绑定 HEAD+树）→ `review`（盲评 PASS/BLOCK）→ `merge` → `finish --merged --cleanup`。
+- 正文两段（决策记录/验证证据）用 `wfk note <id> --section 决策记录|验证证据 --text "…"` 写**主仓账本**
+  （`[policy].ledger_model = 2` 的卡）；不要手改分支里的账本 md——merge 以主仓为准，分支账本改动会丢弃留档。
 - 改 `workflow.toml` 必须在卡 front-matter 声明 `gate_config_change` + 合并时 `gate_config_approved_by`
   签字——尺子不能被测方悄悄改。
 - 写作用域重叠的 issue 并行前必须串行或改 scope（`wfk new` 会自动提醒）。
+- 每日三件：`wfk next`（下一步队列）/ `wfk audit`（账本健康）/ `wfk board`（静态看板）。
 """
 
 AGENTS_MD = """\
@@ -125,6 +127,7 @@ AGENTS_MD = """\
 5. 合并闸签字不可自签：`gate_config_approved_by` 必须是用户落款（或用户明示的
    代合授权 + 当日指令）。
 6. 验收断言必须可执行绑定 `@step:<层>.<步骤>`；MANUAL 断言 `by=`/`how=` 非空。
+7. 领活先看 `wfk brief <id>`（一页交接包）；关账两段用 `wfk note <id> --section 决策记录|验证证据` 写主仓账本。
 """
 
 LOCKS_MD = """\
@@ -165,8 +168,13 @@ def derive_prefix(project: str) -> str:
     return pfx[:6]
 
 
+def _pack_dir(profile: str) -> Path:
+    return Path(__file__).resolve().parent / "packs" / profile
+
+
 def scaffold(root: Path, *, force: bool = False, branch: str | None = None,
-             prefix: str | None = None) -> int:
+             prefix: str | None = None, profile: str | None = "software") -> int:
+    profile = (profile or "software").strip().lower()
     root = root.resolve()
     if not (root / ".git").exists():
         die("当前目录不是 git 仓——wfk 实例必须长在 git 仓上（先 git init + 首提交）。")
@@ -183,13 +191,35 @@ def scaffold(root: Path, *, force: bool = False, branch: str | None = None,
         "project": project, "PREFIX": PREFIX, "branch": branch,
         "wtroot": wtroot, "issue_dir": issue_dir,
     }
-    files: list[tuple[Path, str]] = [
-        (root / "workflow.toml", WORKFLOW_TOML.format(**sub)),
-        (root / issue_dir / "_template.md", ISSUE_TEMPLATE.format(PREFIX=PREFIX)),
-        (root / issue_dir / "README.md", ISSUE_README.replace("<PREFIX>", PREFIX)),
-        (root / "AGENTS.md", AGENTS_MD),
-        (root / "docs" / "LOCKS.md", LOCKS_MD),
-    ]
+    gi_lines = ["__pycache__/", "*.pyc", ".wf/"]
+    if profile != "software":
+        # 领域包（packs/<profile>/）：文件带 {{project}} 等占位符；AGENTS.template.md 落盘成 AGENTS.md
+        pdir = _pack_dir(profile)
+        if not pdir.is_dir():
+            die(f"找不到领域包 packs/{profile}/（目录 {pdir} 不存在——分发包里是否缺 packs/？）")
+        subs = {"{{project}}": project, "{{PREFIX}}": PREFIX, "{{branch}}": branch,
+                "{{wtroot}}": wtroot, "{{issue_dir}}": issue_dir}
+        files = []
+        for f in sorted(pdir.rglob("*")):
+            if not f.is_file() or "__pycache__" in f.parts:
+                continue
+            rel = f.relative_to(pdir).as_posix()
+            dest_rel = rel[:-len(".template.md")] + ".md" if rel.endswith(".template.md") else rel
+            text = f.read_text(encoding="utf-8")
+            for k, v in subs.items():
+                text = text.replace(k, v)
+            files.append((root / dest_rel, text))
+        if not any(pth == root / issue_dir / "README.md" for pth, _ in files):
+            files.append((root / issue_dir / "README.md", ISSUE_README.replace("<PREFIX>", PREFIX)))
+        gi_lines += ["out/"] + ([".hyperframes/"] if profile == "video" else [])
+    else:
+        files = [
+            (root / "workflow.toml", WORKFLOW_TOML.format(**sub)),
+            (root / issue_dir / "_template.md", ISSUE_TEMPLATE.format(PREFIX=PREFIX)),
+            (root / issue_dir / "README.md", ISSUE_README.replace("<PREFIX>", PREFIX)),
+            (root / "AGENTS.md", AGENTS_MD),
+            (root / "docs" / "LOCKS.md", LOCKS_MD),
+        ]
     wrote: list[str] = []
     for path, text in files:
         is_cfg = path.name == "workflow.toml"
@@ -200,20 +230,26 @@ def scaffold(root: Path, *, force: bool = False, branch: str | None = None,
         wrote.append(str(path.relative_to(root)).replace("\\", "/"))
 
     gi = root / ".gitignore"
-    if gi.is_file():
-        if GITIGNORE_ADD not in gi.read_text(encoding="utf-8", errors="replace"):
-            with open(gi, "a", encoding="utf-8", newline="\n") as fh:
-                fh.write(f"\n{GITIGNORE_ADD}\n")
-            wrote.append(".gitignore(+.wf/)")
-    else:
-        gi.write_text(GITIGNORE_ADD + "\n", encoding="utf-8", newline="\n")
-        wrote.append(".gitignore")
+    existing = gi.read_text(encoding="utf-8", errors="replace") if gi.is_file() else ""
+    have = {ln.strip() for ln in existing.splitlines()}
+    missing = [ln for ln in gi_lines if ln not in have]
+    if missing:
+        add = "\n".join(missing) + "\n"
+        with open(gi, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(("" if (not existing or existing.endswith("\n")) else "\n") + add)
+        wrote.append(".gitignore(+" + ",".join(missing) + ")")
 
-    print(f"[init] project={project}  id_prefix={PREFIX}  branch={branch}")
+    print(f"[init] project={project}  id_prefix={PREFIX}  branch={branch}  profile={profile}")
     for w in wrote:
         print(f"  铺设 {w}")
     print("[next] 把协议文件提交进默认分支（wfk start 从默认分支切 worktree）：")
-    print("        git add workflow.toml docs AGENTS.md .gitignore && git commit -m 'chore: wfk init'")
+    print("        git add workflow.toml docs AGENTS.md tools .gitignore 2>/dev/null; git commit -m 'chore: wfk init'")
+    if profile == "video":
+        print("[next] video profile：工程根要有 HyperFrames 的 index.html（npx hyperframes init . --skip-skills）；"
+              "门禁在 g0 合同检查 → g1 渲染+媒体断言 → g2 抽帧审计。")
+    if profile == "game":
+        print("[next] game profile：Godot 工程（project.godot / main.tscn / tests/test_runner.gd）；"
+              "门禁在 g0 工程加载 → g1 headless 逻辑测试 → g2 真机试玩录像。")
     print("[next] 试发一张卡：python wfk.py new 试运行 --kind process "
           f"--verify 'A1: {{py}} -m pytest -q tests @step:g1.pytest'")
     return 0

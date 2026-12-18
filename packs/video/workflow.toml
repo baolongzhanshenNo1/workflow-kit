@@ -1,0 +1,65 @@
+# {{project}} —— wfk 实例档案（`wfk init --profile video` 生成；之后只放项目差异）
+# 协议：{{issue_dir}}/README.md　串行资源：docs/LOCKS.md　工人红线：AGENTS.md
+
+project = "{{project}}"
+id_prefix = "{{PREFIX}}"
+issue_dir = "{{issue_dir}}"
+
+[repos]
+main = { path = ".", default_branch = "{{branch}}" }
+
+[worktree]
+root = "{{wtroot}}"
+
+[tests]
+default = "tests"
+
+[gate]
+# 证据带 env= 工具链指纹：hyperframes / node / ffmpeg 换版都算「换尺子」
+env_fingerprint = ["{py} tools/wf_video_gate.py version", "node --version"]
+
+# 门禁 G0：合同层（静态 lint + HyperFrames 官方 check），不渲染成片。
+[[gate.g0.steps]]
+name = "contract-lint"
+cmd = "{py} tools/wf_video_gate.py lint"
+timeout = 60
+
+[[gate.g0.steps]]
+name = "hf-check"
+cmd = "{py} tools/wf_video_gate.py check"
+timeout = 600
+
+# 门禁 G1：渲染 + 媒体断言（时长/分辨率/fps/黑场/亮度）。
+[[gate.g1.steps]]
+name = "render"
+cmd = "{py} tools/wf_video_gate.py render --out out/film.mp4 --quality draft --fps 30"
+timeout = 900
+outputs = ["out/film.mp4"]
+
+[[gate.g1.steps]]
+name = "media-verify"
+cmd = "{py} tools/wf_video_gate.py verify --file out/film.mp4 --width 1920 --height 1080 --fps 30 --min-duration 3 --max-duration 600"
+timeout = 240
+
+# 门禁 G2：抽帧视觉审计（非黑帧、非纯色、落 PNG 供人复核）。
+[[gate.g2.steps]]
+name = "frame-audit"
+cmd = "{py} tools/wf_video_gate.py frames --file out/film.mp4 --out out/frames --count 6"
+timeout = 240
+outputs = ["out/frames/*.png"]
+
+[policy]
+require_executable_assertions = true
+require_kind = true
+visual_required_for = []
+required_tiers = { default = ["g0", "g1"], engine = ["g2"] }
+review_required_kinds = ["engine"]
+kinds = ["engine", "measure", "process", "hygiene", "unclassified", "release"]
+aging = { proposed_days = 14, in_progress_days = 7 }
+ledger_model = 2
+
+[metrics]
+"video.duration_s" = "成片时长（秒）"
+"video.fps" = "帧率"
+"video.frame_audit" = "抽帧审计通过帧数/总帧数"
+"video.gate_pass" = "g0/g1/g2 全绿"
